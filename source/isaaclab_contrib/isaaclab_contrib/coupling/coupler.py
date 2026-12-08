@@ -211,6 +211,14 @@ class NewtonCouplerManager(NewtonVBDManager):
                     f"CouplerEntryCfg {entry.name!r} enables MJWarpSolverCfg.use_mujoco_cpu, whose global reset "
                     "state cannot yet preserve the manager's per-world reset-mask lifecycle inside a coupled entry."
                 )
+            if (
+                isinstance(nested_cfg, MJWarpSolverCfg)
+                or getattr(nested_cfg, "solver_type", None) == "mujoco_warp"
+            ) and getattr(nested_cfg, "enable_sleeping", False):
+                raise NotImplementedError(
+                    f"CouplerEntryCfg {entry.name!r} enables MJWarp enable_sleeping=True, which is not "
+                    "supported inside coupled-solver entries; set enable_sleeping=False on the MJWarp solver."
+                )
 
     @classmethod
     def _validate_resolved_entries(

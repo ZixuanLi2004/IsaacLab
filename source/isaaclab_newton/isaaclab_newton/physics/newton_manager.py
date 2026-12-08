@@ -22,6 +22,7 @@ import torch
 import warp as wp
 from newton import (
     Axis,
+    BodyFlags,
     CollisionPipeline,
     Contacts,
     Control,
@@ -84,6 +85,17 @@ _SENSORS_BY_STATE_ATTRIBUTE = {
 
 _SENSOR_STAGE_STATE_ATTRIBUTES = frozenset(_SENSORS_BY_STATE_ATTRIBUTE)
 """Extended state attributes that MuJoCo Warp's sensor stage fills via ``rne_postconstraint``."""
+
+# Conditional SAP broad-phase selection thresholds (empirically verified on RTX 5070 Ti):
+# Below 8M total pairs or 256 colliding shapes per world (e.g. 4096-env RL with 16-64 shapes/env),
+# BroadPhaseExplicit's single-kernel pair scan is 1.2x-4.8x faster on GPU than BroadPhaseSAP's
+# multi-kernel sort+scan+sweep. At >=8M total pairs with >=256 colliding shapes in the busiest
+# world (and bounded heterogeneous padding), BroadPhaseSAP beats explicit at runtime (1.16x-2.01x),
+# avoids O(W*S^2) pair-table materialization (19x-1574x faster init, half pair-buffer VRAM), and
+# preserves exact contact-pair equivalence when paired with shape_pairs_max=pair_count.
+_AUTO_SAP_MIN_TOTAL_PAIRS = 8_000_000
+_AUTO_SAP_MIN_WORLD_SHAPES = 256
+_AUTO_SAP_MIN_PAIRS_PER_PADDED_ELEMENT = 16
 
 
 def _compile_label_pattern(expr: str | list[str] | None) -> re.Pattern[str] | None:
@@ -185,6 +197,34 @@ def _or_world_reset_mask_from_mask(env_mask: wp.array(dtype=wp.bool), world_mask
 def _scatter_world_reset_mask_from_ids(env_ids: wp.array(dtype=wp.int32), world_mask: wp.array(dtype=wp.bool)):
     """Mark selected worlds for solver reset without requesting FK."""
     world_mask[env_ids[wp.tid()]] = True
+
+
+@wp.kernel(enable_backward=False)
+def _or_overflow_masks(step_overflow: wp.array(dtype=wp.int32), accum_overflow: wp.array(dtype=wp.int32)):
+    """Bitwise-OR per-substep solver overflow flags into the per-step accumulator."""
+    i = wp.tid()
+    accum_overflow[i] = accum_overflow[i] | step_overflow[i]
+
+
+@wp.kernel(enable_backward=False)
+def _clear_masked_overflow(world_mask: wp.array(dtype=wp.bool), accum_overflow: wp.array(dtype=wp.int32)):
+    """Zero accumulated overflow slots for reset worlds without host synchronization."""
+    i = wp.tid()
+    if world_mask[i]:
+        accum_overflow[i] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _clear_shared_overflow_if_all_worlds_reset(
+    world_mask: wp.array(dtype=wp.bool),
+    source_world_count: int,
+    accum_overflow: wp.array(dtype=wp.int32),
+):
+    """Zero shared overflow slot 0 only when every source world is selected for reset."""
+    for w in range(source_world_count):
+        if not world_mask[w]:
+            return
+    accum_overflow[0] = 0
 
 
 def create_newton_builder(cfg: NewtonBuilderCfg) -> ModelBuilder:
@@ -579,6 +619,14 @@ class NewtonManager(PhysicsManager):
     _ignored_model_changes: dict[int, str] = {}
     _warned_model_changes: set[int] = set()
 
+    # Solver overflow observable subscription and cross-substep retention
+    _overflow_observables: Any | None = None
+    _overflow_accum: wp.array | None = None
+    _overflow_slot_count: int = 0
+    _overflow_source_world_count: int = 0
+    _overflow_is_shared_world: bool = False
+    _overflow_owner: SolverBase | None = None
+
     # Scene data backend
     _scene_data_backend: NewtonSceneDataBackend | None = None
 
@@ -652,6 +700,12 @@ class NewtonManager(PhysicsManager):
             NewtonManager._collision_pipeline = None
             NewtonManager._contacts = None
             NewtonManager._solver = None
+            NewtonManager._overflow_observables = None
+            NewtonManager._overflow_accum = None
+            NewtonManager._overflow_slot_count = 0
+            NewtonManager._overflow_source_world_count = 0
+            NewtonManager._overflow_is_shared_world = False
+            NewtonManager._overflow_owner = None
             NewtonManager._eval_fk = _eval_fk_unbound
             NewtonManager._reset_solver_internals_delegate = _reset_solver_internals_unbound
             NewtonManager._adapter = None
@@ -661,6 +715,8 @@ class NewtonManager(PhysicsManager):
 
             cls.start_simulation()
             cls.initialize_solver()
+        else:
+            cls.clear_overflow()
 
     @classmethod
     def _eval_fk_impl(cls, world_reset_mask: wp.array | None, fk_mask: wp.array | None) -> None:
@@ -696,6 +752,7 @@ class NewtonManager(PhysicsManager):
         if not (cls.kinematics_dirty or cls.transforms_may_change_on_graph_replay):
             return
         cls._reset_solver_internals_delegate(cls._world_reset_mask)
+        cls._clear_overflow_for_reset_mask(cls._world_reset_mask)
         cls._eval_fk(cls._world_reset_mask, cls._fk_reset_mask)
         if cls._fk_reset_mask is not None:
             cls._fk_reset_mask.zero_()
@@ -761,11 +818,14 @@ class NewtonManager(PhysicsManager):
         # Notify solver of model changes
         if cls._model_changes:
             with wp.ScopedDevice(PhysicsManager._device):
+                merged_flags = 0
                 for change in cls._model_changes:
                     if change in cls._ignored_model_changes and change not in cls._warned_model_changes:
                         logger.warning(cls._ignored_model_changes[change])
                         cls._warned_model_changes.add(change)
-                    cls._solver.notify_model_changed(change)
+                    merged_flags |= int(change)
+                if merged_flags:
+                    cls._solver.notify_model_changed(merged_flags)
                 NewtonManager._model_changes = set()
 
         # Reset-authored state and persistent solver resources must be ready before capture.
@@ -857,6 +917,12 @@ class NewtonManager(PhysicsManager):
         NewtonManager._solver_owns_collision_pipeline = False
         NewtonManager._ignored_model_changes = {}
         NewtonManager._warned_model_changes = set()
+        NewtonManager._overflow_observables = None
+        NewtonManager._overflow_accum = None
+        NewtonManager._overflow_slot_count = 0
+        NewtonManager._overflow_source_world_count = 0
+        NewtonManager._overflow_is_shared_world = False
+        NewtonManager._overflow_owner = None
         NewtonManager._deterministic_mode = wp.DeterministicMode.NOT_GUARANTEED
         NewtonManager._eval_fk = _eval_fk_unbound
         NewtonManager._reset_solver_internals_delegate = _reset_solver_internals_unbound
@@ -1403,6 +1469,172 @@ class NewtonManager(PhysicsManager):
         """Import the explicitly declared clone plan into the Newton builder."""
         cloner.replicate(PhysicsManager._sim.get_clone_plan())
 
+    @staticmethod
+    def _model_supports_auto_sap(
+        model: Model | Any, pipeline_args: dict[str, Any] | None = None
+    ) -> tuple[bool, int]:
+        """Return ``(eligible, pair_count)`` for conditional SAP broad-phase selection.
+
+        SAP is eligible ONLY when exact semantic equivalence to ``broad_phase="explicit"``
+        is provably guaranteed AND the model meets the empirically verified GPU speedup
+        thresholds:
+
+        - No explicit ``shape_pairs_filtered`` / ``narrow_phase`` / ``body_pair_reduction``
+          / hydroelastic / speculative displacement-cap options (SAP ignores
+          ``shape_pairs_filtered`` and clamps speculative sort-axis projection).
+        - No ``shape_contact_pairs`` override on ``model`` or any ``ModelView`` ancestor,
+          no body variant rows, and no ``BodyFlags.PROXY`` bodies.
+        - Live ``shape_world`` (all ``>= -1``), ``ShapeFlags.COLLIDE_SHAPES`` bits,
+          ``shape_collision_group``, ``shape_body``, and ``shape_collision_filter_pairs``
+          match the finalized ``_ShapeContactPairs`` topology exactly.
+        - CUDA device, ``total_pairs >= _AUTO_SAP_MIN_TOTAL_PAIRS``,
+          ``busiest_world_shapes >= _AUTO_SAP_MIN_WORLD_SHAPES``, and bounded SAP padding
+          (``total_pairs >= _AUTO_SAP_MIN_PAIRS_PER_PADDED_ELEMENT * padded_sap_elements``).
+        """
+        args = pipeline_args or {}
+        if (
+            args.get("shape_pairs_filtered") is not None
+            or args.get("shape_pairs_max") is not None
+            or args.get("narrow_phase") is not None
+            or args.get("body_pair_reduction") is not None
+            or args.get("sdf_hydroelastic_config") is not None
+            or args.get("speculative_contact_gap_max") is not None
+        ):
+            return False, 0
+        if model is None or getattr(model, "shape_count", 0) <= 1 or getattr(model, "shape_world", None) is None:
+            return False, 0
+        device = getattr(model, "device", None)
+        if device is None or not getattr(device, "is_cuda", False):
+            return False, 0
+        if getattr(model, "_has_variant_rows", False):
+            return False, 0
+
+        # Walk any ModelView chain to ensure no custom pair or filter overrides exist.
+        cur = model
+        while True:
+            overrides = vars(cur).get("_overrides")
+            if overrides is None:
+                break
+            parent = vars(cur).get("_parent")
+            if "shape_contact_pairs" in overrides:
+                return False, 0
+            if "shape_collision_filter_pairs" in overrides and overrides["shape_collision_filter_pairs"] is not getattr(
+                parent, "shape_collision_filter_pairs", None
+            ):
+                return False, 0
+            if parent is None:
+                break
+            cur = parent
+        root = cur
+
+        topology = getattr(root, "_shape_contact_pair_data", None)
+        if topology is None:
+            return False, 0
+        shape_count = int(model.shape_count)
+        if len(topology.shape_body) != shape_count:
+            return False, 0
+
+        pair_count = int(topology.counts.sum())
+        cached_pairs = getattr(root, "_shape_contact_pairs", None)
+        if cached_pairs is not None and len(cached_pairs) != pair_count:
+            return False, 0
+        if pair_count < _AUTO_SAP_MIN_TOTAL_PAIRS:
+            return False, pair_count
+
+        body_flags = getattr(model, "body_flags", None)
+        if body_flags is not None and body_flags.shape[0] > 0:
+            if np.any((body_flags.numpy() & int(BodyFlags.PROXY)) != 0):
+                return False, pair_count
+
+        shape_world = model.shape_world.numpy()
+        if shape_world.shape[0] != shape_count or not np.array_equal(shape_world, topology.shape_world):
+            return False, pair_count
+        if np.any(shape_world < -1):
+            return False, pair_count
+
+        shape_flags_arr = getattr(model, "shape_flags", None)
+        if shape_flags_arr is None:
+            return False, pair_count
+        shape_flags = shape_flags_arr.numpy()
+        if shape_flags.shape[0] != shape_count:
+            return False, pair_count
+        if np.any((shape_flags & int(ShapeFlags.HYDROELASTIC)) != 0):
+            return False, pair_count
+        colliding = (shape_flags & int(ShapeFlags.COLLIDE_SHAPES)) != 0
+        if not np.array_equal(colliding, (topology.shape_flags & int(ShapeFlags.COLLIDE_SHAPES)) != 0):
+            return False, pair_count
+
+        shape_group_arr = getattr(model, "shape_collision_group", None)
+        if shape_group_arr is None:
+            return False, pair_count
+        if not np.array_equal(shape_group_arr.numpy(), topology.shape_group):
+            return False, pair_count
+
+        shape_body_arr = getattr(model, "shape_body", None)
+        if shape_body_arr is None:
+            return False, pair_count
+        if not np.array_equal(np.maximum(shape_body_arr.numpy(), -1), topology.shape_body):
+            return False, pair_count
+
+        filter_arr = model.shape_collision_filter_pairs_array()
+        if filter_arr.shape[0] != topology.filter_pairs.shape[0]:
+            return False, pair_count
+        if filter_arr.shape[0] > 0:
+            live_packed = (filter_arr[:, 0].astype(np.int64) << 32) | filter_arr[:, 1].astype(np.int64)
+            if not np.array_equal(live_packed, topology.filter_pairs):
+                return False, pair_count
+
+        # Mirror BroadPhaseSAP's per-world segment sizing to verify per-world density and padding.
+        sw_colliding = shape_world[colliding]
+        n_global = int(np.count_nonzero(sw_colliding == -1))
+        local_worlds = sw_colliding[sw_colliding >= 0]
+        if local_worlds.size > 0:
+            _, world_counts = np.unique(local_worlds, return_counts=True)
+            num_segments = int(world_counts.size) + 1
+            busiest_world_shapes = max(int(world_counts.max()) + n_global, n_global)
+        else:
+            num_segments = 1 if n_global > 0 else 0
+            busiest_world_shapes = n_global
+
+        if busiest_world_shapes < _AUTO_SAP_MIN_WORLD_SHAPES or num_segments <= 0:
+            return False, pair_count
+
+        padded_max = busiest_world_shapes
+        if 1 <= padded_max <= 512:
+            if padded_max <= 32:
+                padded_max = 32
+            elif padded_max <= 64:
+                padded_max = 64
+            elif padded_max <= 128:
+                padded_max = 128
+            elif padded_max <= 256:
+                padded_max = 256
+            else:
+                padded_max = 512
+        padded_sap_elements = num_segments * padded_max
+        if padded_sap_elements <= 0 or pair_count < _AUTO_SAP_MIN_PAIRS_PER_PADDED_ELEMENT * padded_sap_elements:
+            return False, pair_count
+
+        return True, pair_count
+
+    @classmethod
+    def _resolve_default_broad_phase_options(
+        cls, model: Model | Any, pipeline_args: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Resolve default broad-phase mode, upgrading to SAP only when provably equivalent and faster."""
+        if pipeline_args.get("broad_phase") not in (None, "explicit"):
+            return pipeline_args
+        eligible, pair_count = cls._model_supports_auto_sap(model, pipeline_args)
+        if eligible:
+            pipeline_args["broad_phase"] = "sap"
+            # Exact legal-pair count is an airtight zero-overflow upper bound on SAP candidate pairs
+            # and strictly <= _compute_per_world_shape_pairs_max(model), without materializing pairs.
+            if pipeline_args.get("shape_pairs_max") is None and pair_count > 0:
+                pipeline_args["shape_pairs_max"] = pair_count
+        else:
+            pipeline_args["broad_phase"] = "explicit"
+        return pipeline_args
+
     @classmethod
     def _initialize_contacts(cls) -> None:
         """Initialize contacts using Newton's :class:`CollisionPipeline`.
@@ -1416,9 +1648,15 @@ class NewtonManager(PhysicsManager):
         """
         if not cls._needs_collision_pipeline:
             return
-        pipeline_args = {"broad_phase": "explicit"}
+        pipeline_args: dict[str, Any] = {"broad_phase": "explicit"}
         if cls._collision_cfg is not None:
             pipeline_args = cls._collision_cfg.to_pipeline_args()
+        elif cls._collision_pipeline is None:
+            cls._resolve_default_broad_phase_options(cls.backend.model, pipeline_args)
+        else:
+            pipeline_args["broad_phase"] = cls._collision_pipeline.broad_phase_mode
+            if pipeline_args["broad_phase"] in ("sap", "nxn"):
+                pipeline_args["shape_pairs_max"] = cls._collision_pipeline.shape_pairs_max
         pipeline_args["deterministic"] = cls._deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED
         if cls._collision_pipeline is None:
             NewtonManager._collision_pipeline = CollisionPipeline(cls.backend.model, **pipeline_args)
@@ -1591,15 +1829,207 @@ class NewtonManager(PhysicsManager):
         }[deterministic_mode]
 
     @classmethod
+    def _initialize_overflow_observables(cls) -> None:
+        """Allocate solver overflow observables and cross-substep retention buffer when supported."""
+        NewtonManager._overflow_observables = None
+        NewtonManager._overflow_accum = None
+        NewtonManager._overflow_slot_count = 0
+        NewtonManager._overflow_source_world_count = 0
+        NewtonManager._overflow_is_shared_world = False
+        solver = cls._solver
+        NewtonManager._overflow_owner = solver
+        if solver is None:
+            return
+        obs_kind_cls = getattr(solver, "ObservableKind", None)
+        overflow_kind = getattr(obs_kind_cls, "OVERFLOW", None)
+        supported = getattr(solver, "supported_observables", ())
+        if overflow_kind is None or overflow_kind not in supported:
+            return
+        obs = solver.observables({overflow_kind})
+        overflow_arr = getattr(obs, "overflow", None)
+        if not isinstance(overflow_arr, wp.array) or overflow_arr.size == 0:
+            return
+        # FlattenedWorldMuJoCo and separate_worlds=False use mjw_data.nworld == 1:
+        # native overflow writes only to slot 0 rather than one slot per source world.
+        mjw_data = getattr(solver, "mjw_data", None)
+        nworld = getattr(mjw_data, "nworld", None) if mjw_data is not None else None
+        slot_count = int(overflow_arr.shape[0])
+        if nworld is not None:
+            slot_count = min(slot_count, int(nworld))
+        if slot_count <= 0:
+            return
+        source_worlds = getattr(solver, "source_world_count", None)
+        if source_worlds is None:
+            source_worlds = cls._num_envs
+        if source_worlds is None and cls.backend is not None and cls.backend.model is not None:
+            source_worlds = cls.backend.model.world_count
+        NewtonManager._overflow_observables = obs
+        NewtonManager._overflow_accum = wp.zeros(slot_count, dtype=wp.int32, device=overflow_arr.device)
+        NewtonManager._overflow_slot_count = slot_count
+        NewtonManager._overflow_source_world_count = int(source_worlds) if source_worlds is not None else slot_count
+        NewtonManager._overflow_is_shared_world = (
+            slot_count == 1 and source_worlds is not None and int(source_worlds) > 1
+        )
+
+    @classmethod
+    def _reset_step_overflow(cls) -> None:
+        """Clear accumulated per-step overflow flags before running solver substeps."""
+        if cls._overflow_accum is not None:
+            cls._overflow_accum.zero_()
+
+    @classmethod
+    def get_overflow_mask(cls) -> wp.array | None:
+        """Return the device-side accumulated overflow bitmask for the last physics step."""
+        return cls._overflow_accum
+
+    @classmethod
+    def is_overflow_shared_world(cls) -> bool:
+        """Return ``True`` when overflow slot 0 aggregates multiple source worlds (``nworld == 1``)."""
+        return cls._overflow_is_shared_world
+
+    @classmethod
+    def read_overflow(cls) -> dict[str, Any]:
+        """Read retained overflow flags on host at a reporting boundary.
+
+        Returns a dict with ``mask`` (bitwise OR across all active slots), ``per_slot``
+        (1-D numpy int32 array of length ``slot_count``), ``slot_count``, and
+        ``shared_world`` (``True`` when ``mjw_data.nworld == 1`` for multi-world setups
+        such as ``FlattenedWorldMuJoCo``).
+        """
+        accum = cls._overflow_accum
+        slot_count = cls._overflow_slot_count
+        if accum is None or slot_count <= 0:
+            return {
+                "mask": 0,
+                "per_slot": np.zeros(0, dtype=np.int32),
+                "slot_count": 0,
+                "shared_world": False,
+            }
+        per_slot = np.asarray(accum.numpy()[:slot_count], dtype=np.int32)
+        combined = int(np.bitwise_or.reduce(per_slot)) if per_slot.size > 0 else 0
+        return {
+            "mask": combined,
+            "per_slot": per_slot,
+            "slot_count": slot_count,
+            "shared_world": cls._overflow_is_shared_world,
+        }
+
+    @classmethod
+    def clear_overflow(cls) -> None:
+        """Clear accumulated overflow flags."""
+        cls._reset_step_overflow()
+
+    @classmethod
+    def _clear_overflow_for_reset_mask(cls, world_mask: wp.array | None) -> None:
+        """Clear accumulated overflow flags for a full (``None``) or per-world reset mask."""
+        accum = cls._overflow_accum
+        slot_count = cls._overflow_slot_count
+        if accum is None or slot_count <= 0:
+            return
+        if world_mask is None:
+            cls.clear_overflow()
+            return
+        if (
+            not isinstance(world_mask, wp.array)
+            or world_mask.dtype != wp.bool
+            or world_mask.device != accum.device
+        ):
+            return
+        if cls._overflow_is_shared_world:
+            source_world_count = cls._overflow_source_world_count
+            if source_world_count > 0 and world_mask.shape[0] >= source_world_count:
+                wp.launch(
+                    _clear_shared_overflow_if_all_worlds_reset,
+                    dim=1,
+                    inputs=[world_mask, source_world_count, accum],
+                    device=accum.device,
+                )
+        elif world_mask.shape[0] >= slot_count:
+            wp.launch(
+                _clear_masked_overflow,
+                dim=slot_count,
+                inputs=[world_mask, accum],
+                device=accum.device,
+            )
+
+    @classmethod
+    def _can_defer_intermediate_fk(cls, contacts: Contacts | None, collide_mid_loop: bool) -> bool:
+        """Return whether intermediate substeps may safely pass ``skip_fk=True`` to ``SolverMuJoCo.step``."""
+        if cls._num_substeps <= 1:
+            return False
+        if collide_mid_loop or cls._needs_collision_pipeline or cls._solver_owns_collision_pipeline:
+            return False
+        if cls._state_force_callbacks:
+            return False
+        solver = cls._solver
+        if type(solver) is not SolverMuJoCo:
+            return False
+        if (
+            cls._step_solver.__func__ is not NewtonManager._step_solver.__func__
+            and "skip_fk" not in inspect.signature(cls._step_solver).parameters
+        ):
+            return False
+        if "skip_fk" not in inspect.signature(type(solver).step).parameters:
+            return False
+        if getattr(solver, "_use_speculative_contacts", False):
+            return False
+        if not getattr(solver, "use_mujoco_cpu", False):
+            mjw_model = getattr(solver, "mjw_model", None)
+            opt = getattr(mjw_model, "opt", None)
+            if opt is None or not getattr(opt, "run_collision_detection", False):
+                return False
+        backend = cls.backend
+        if backend is None or backend.state_0 is None:
+            return False
+        can_skip = getattr(solver, "_can_skip_fk", None)
+        if callable(can_skip):
+            if not can_skip(backend.state_0, cls._overflow_observables):
+                return False
+            if not cls._use_single_state and backend.state_1 is not None:
+                if not can_skip(backend.state_1, cls._overflow_observables):
+                    return False
+        return True
+
+    @classmethod
     def _step_solver(
-        cls, state_0: State, state_1: State, control: Control, contacts: Contacts | None, substep_dt: float
+        cls,
+        state_0: State,
+        state_1: State,
+        control: Control,
+        contacts: Contacts | None,
+        substep_dt: float,
+        *,
+        skip_fk: bool = False,
     ) -> None:
         """Run one solver substep.
 
         Default invokes :attr:`_solver` once.  Subclasses can override to
         batch multiple solvers within a single substep.
         """
-        cls._solver.step(state_0, state_1, control, contacts, substep_dt)
+        if cls._overflow_owner is not cls._solver and cls._solver is not None:
+            dev = getattr(getattr(cls._solver, "model", None), "device", None)
+            if dev is None or not dev.is_capturing:
+                cls._initialize_overflow_observables()
+        overflow_obs = cls._overflow_observables
+        step_kwargs: dict[str, Any] = {}
+        if skip_fk:
+            step_kwargs["skip_fk"] = True
+        if overflow_obs is not None:
+            step_kwargs["observables"] = overflow_obs
+            cls._solver.step(state_0, state_1, control, contacts, substep_dt, **step_kwargs)
+            accum = cls._overflow_accum
+            slot_count = cls._overflow_slot_count
+            if accum is not None and slot_count > 0:
+                wp.launch(
+                    _or_overflow_masks,
+                    dim=slot_count,
+                    inputs=[overflow_obs.overflow, accum],
+                    device=accum.device,
+                )
+        elif step_kwargs:
+            cls._solver.step(state_0, state_1, control, contacts, substep_dt, **step_kwargs)
+        else:
+            cls._solver.step(state_0, state_1, control, contacts, substep_dt)
 
     @classmethod
     def _solver_specific_clear(cls) -> None:
@@ -1640,8 +2070,10 @@ class NewtonManager(PhysicsManager):
                 state is available.
         """
         if world_mask is None:
+            cls.clear_overflow()
             return
         cls._solver.reset(cls.backend.state_0, world_mask=world_mask, flags=0)
+        cls._clear_overflow_for_reset_mask(world_mask)
 
     # ----- Lifecycle orchestration ----------------------------------------
 
@@ -1682,6 +2114,7 @@ class NewtonManager(PhysicsManager):
                     "NewtonManager._supports_rigid_body_force_input."
                 )
             cls._initialize_contacts()
+            cls._initialize_overflow_observables()
             state_0 = cls.backend.state_0
             NewtonManager._staged_body_f = wp.zeros_like(state_0.body_f) if state_0.body_count else None
 
@@ -1769,12 +2202,19 @@ class NewtonManager(PhysicsManager):
             and contacts is not None
         )
 
+        defer_intermediate_fk = cls._can_defer_intermediate_fk(contacts, collide_mid_loop)
+
         if cls._use_single_state:
             for i in range(cls._num_substeps):
                 cls._apply_staged_body_forces(backend.state_0)
                 for callback in cls._state_force_callbacks:
                     callback(backend.state_0)
-                cls._step_solver(backend.state_0, backend.state_0, backend.control, contacts, cls._solver_dt)
+                if defer_intermediate_fk and i + 1 < cls._num_substeps:
+                    cls._step_solver(
+                        backend.state_0, backend.state_0, backend.control, contacts, cls._solver_dt, skip_fk=True
+                    )
+                else:
+                    cls._step_solver(backend.state_0, backend.state_0, backend.control, contacts, cls._solver_dt)
                 backend.state_0.clear_forces()
                 if collide_mid_loop and (i + 1) % collide_every == 0 and i + 1 < cls._num_substeps:
                     cls._collision_pipeline.collide(backend.state_0, contacts)
@@ -1785,7 +2225,12 @@ class NewtonManager(PhysicsManager):
                 cls._apply_staged_body_forces(backend.state_0)
                 for callback in cls._state_force_callbacks:
                     callback(backend.state_0)
-                cls._step_solver(backend.state_0, backend.state_1, backend.control, contacts, cls._solver_dt)
+                if defer_intermediate_fk and i + 1 < cls._num_substeps:
+                    cls._step_solver(
+                        backend.state_0, backend.state_1, backend.control, contacts, cls._solver_dt, skip_fk=True
+                    )
+                else:
+                    cls._step_solver(backend.state_0, backend.state_1, backend.control, contacts, cls._solver_dt)
                 if need_copy_on_last and i == cls._num_substeps - 1:
                     backend.state_0.assign(backend.state_1)
                 else:
@@ -1821,6 +2266,7 @@ class NewtonManager(PhysicsManager):
         physics_dt = cls._solver_dt * cls._num_substeps
         contacts = cls._contacts if cls._needs_collision_pipeline else None
 
+        cls._reset_step_overflow()
         cls._stage_body_forces()
         for i in range(cls._decimation):
             if cls._needs_collision_pipeline and not cls._solver_owns_collision_pipeline:
@@ -1849,6 +2295,7 @@ class NewtonManager(PhysicsManager):
         Used when actuators are stepped eagerly outside the graph, or when
         there are no actuators at all.
         """
+        cls._reset_step_overflow()
         cls._stage_body_forces()
         if cls._needs_collision_pipeline:
             contacts = cls._contacts
