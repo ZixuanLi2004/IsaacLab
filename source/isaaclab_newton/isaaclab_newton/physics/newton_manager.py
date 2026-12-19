@@ -56,6 +56,7 @@ from isaaclab.utils.warp.index_kernel import IndexKernelDispatcher
 
 from isaaclab_newton.physics.featherstone_manager_cfg import FeatherstoneSolverCfg
 from isaaclab_newton.physics.mjwarp_manager_cfg import MJWarpSolverCfg
+from isaaclab_newton.physics.newton_collision_cfg import merge_collision_deterministic
 from isaaclab_newton.physics.newton_manager_cfg import (
     NewtonBackendCfg,
     NewtonBuilderCfg,
@@ -85,6 +86,87 @@ _SENSORS_BY_STATE_ATTRIBUTE = {
 
 _SENSOR_STAGE_STATE_ATTRIBUTES = frozenset(_SENSORS_BY_STATE_ATTRIBUTE)
 """Extended state attributes that MuJoCo Warp's sensor stage fills via ``rne_postconstraint``."""
+
+_STATE_ATTR_TO_OBSERVABLE_KIND = {
+    "body_qdd": "body_qdd",
+    "body_parent_f": "body_parent_f",
+    "qfrc_actuator": "qfrc_actuator",
+    "mujoco.qfrc_actuator": "qfrc_actuator",
+}
+"""Mapping from legacy extended state attribute names to Newton ``ObservableKind`` strings."""
+
+_CONTACT_ATTR_TO_OBSERVABLE_KIND = {
+    "force": "contact_f",
+    "contact_f": "contact_f",
+}
+"""Mapping from legacy extended contact attribute names to Newton ``ObservableKind`` strings."""
+
+_PARTICLE_PROPERTIES_FLAG = int(getattr(ModelFlags, "PARTICLE_PROPERTIES", ModelFlags.MODEL_PROPERTIES))
+_NONE_MODEL_FLAG = int(getattr(ModelFlags, "NONE", 0))
+
+_FALLBACK_MODEL_ATTRIBUTE_NOTIFY_FLAGS: dict[str, int] = {
+    "gravity": int(ModelFlags.MODEL_PROPERTIES),
+    "tendon_guide_mu": int(ModelFlags.TENDON_PROPERTIES),
+    "tendon_segment_compliance": int(ModelFlags.TENDON_PROPERTIES),
+    "tendon_segment_damping": int(ModelFlags.TENDON_PROPERTIES),
+    "tendon_segment_rest_length": int(ModelFlags.TENDON_PROPERTIES),
+    "particle_mass": _PARTICLE_PROPERTIES_FLAG,
+    "particle_inv_mass": _PARTICLE_PROPERTIES_FLAG,
+    "particle_radius": _PARTICLE_PROPERTIES_FLAG,
+    "particle_flags": _PARTICLE_PROPERTIES_FLAG,
+    "body_q": int(ModelFlags.BODY_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES),
+    "body_qd": int(ModelFlags.BODY_PROPERTIES),
+    "body_com": int(ModelFlags.BODY_INERTIAL_PROPERTIES),
+    "body_inertia": int(ModelFlags.BODY_INERTIAL_PROPERTIES),
+    "body_inv_inertia": int(ModelFlags.BODY_INERTIAL_PROPERTIES),
+    "body_mass": int(ModelFlags.BODY_INERTIAL_PROPERTIES),
+    "body_inv_mass": int(ModelFlags.BODY_INERTIAL_PROPERTIES),
+    "body_flags": int(ModelFlags.BODY_PROPERTIES),
+    "shape_transform": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_ke": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_kd": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_kf": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_ka": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_mu": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_restitution": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_mu_torsional": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_mu_rolling": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_material_kh": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_surface_velocity": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_gap": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_is_solid": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_margin": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_scale": int(ModelFlags.SHAPE_PROPERTIES),
+    "shape_collision_radius": int(ModelFlags.SHAPE_PROPERTIES),
+    "attachment_particle_body_stiffness": int(ModelFlags.CONSTRAINT_PROPERTIES),
+    "attachment_particle_body_damping": int(ModelFlags.CONSTRAINT_PROPERTIES),
+    "attachment_particle_body_enabled": int(ModelFlags.CONSTRAINT_PROPERTIES),
+    "joint_mimic_coeffs": int(ModelFlags.CONSTRAINT_PROPERTIES),
+    "joint_X_p": int(ModelFlags.JOINT_PROPERTIES),
+    "joint_X_c": int(ModelFlags.JOINT_PROPERTIES),
+    "joint_enabled": int(ModelFlags.JOINT_PROPERTIES),
+    "joint_q": int(ModelFlags.JOINT_PROPERTIES),
+    "joint_f": _NONE_MODEL_FLAG,
+    "joint_armature": int(ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES),
+    "joint_target_q": _NONE_MODEL_FLAG,
+    "joint_target_qd": _NONE_MODEL_FLAG,
+    "joint_act": _NONE_MODEL_FLAG,
+    "joint_axis": int(ModelFlags.JOINT_PROPERTIES),
+    "joint_target_mode": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_target_ke": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_target_kd": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_damping": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_stiffness": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_rest_q": int(ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES),
+    "joint_limit_lower": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_limit_upper": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_limit_ke": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_limit_kd": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_effort_limit": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_friction": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+    "joint_velocity_limit": int(ModelFlags.JOINT_DOF_FORCE_PROPERTIES),
+}
+"""Fallback model-attribute to ``ModelFlags`` mapping for installed Newton 1.8 builds."""
 
 # Conditional SAP broad-phase selection thresholds (empirically verified on RTX 5070 Ti):
 # Below 8M total pairs or 256 colliding shapes per world (e.g. 4096-env RL with 16-64 shapes/env),
@@ -220,11 +302,16 @@ def _clear_shared_overflow_if_all_worlds_reset(
     source_world_count: int,
     accum_overflow: wp.array(dtype=wp.int32),
 ):
-    """Zero shared overflow slot 0 only when every source world is selected for reset."""
+    """Zero shared overflow slot 0 when all source worlds reset, and global slot [-1] if masked."""
+    all_local = int(1)
     for w in range(source_world_count):
         if not world_mask[w]:
-            return
-    accum_overflow[0] = 0
+            all_local = int(0)
+    if all_local != 0:
+        accum_overflow[0] = 0
+    if accum_overflow.shape[0] > 1 and world_mask.shape[0] > source_world_count:
+        if world_mask[world_mask.shape[0] - 1]:
+            accum_overflow[accum_overflow.shape[0] - 1] = 0
 
 
 def create_newton_builder(cfg: NewtonBuilderCfg) -> ModelBuilder:
@@ -241,12 +328,54 @@ def create_newton_builder(cfg: NewtonBuilderCfg) -> ModelBuilder:
     return ModelBuilder()
 
 
+@contextlib.contextmanager
+def _maybe_wedojo_sdf_cache_scope():
+    """Activate WeDojo's versioned ``.sdf-cache`` around ``builder.finalize()`` when available.
+
+    Uses an optional guarded import so ``isaaclab_newton`` has zero hard dependency on ``Env``.
+    When an outer ``newton_sdf_cache_scope()`` is already active, yields its report without
+    shadowing it; when ``WEDOJO_SDF_CACHE_DIR`` is disabled, ``newton_sdf_cache_scope()`` acts
+    as a no-op pass-through.
+    """
+    try:
+        from Env.Environment.cooking import sdf_cache as _sdf_cache  # noqa: PLC0415
+    except ImportError:
+        yield None
+        return
+
+    outer_report = None
+    already_patched = False
+    try:
+        sdf_cls = _sdf_cache._import_sdf_class()
+        already_patched = getattr(sdf_cls.create_from_mesh, "_wedojo_original", None) is not None
+        outer_report = _sdf_cache._ACTIVE_SDF_REPORT.get()
+    except Exception:
+        already_patched = False
+        outer_report = None
+
+    if already_patched:
+        yield outer_report
+        return
+
+    with _sdf_cache.newton_sdf_cache_scope() as report:
+        try:
+            yield report
+        finally:
+            if outer_report is not None and outer_report is not report:
+                outer_report.setdefault("entries", []).extend(report["entries"])
+                outer_report["hits"] = int(outer_report.get("hits", 0)) + report["hits"]
+                outer_report["misses"] = int(outer_report.get("misses", 0)) + report["misses"]
+                outer_report["cache_dir"] = report["cache_dir"]
+                outer_report["backend"] = report["backend"]
+
+
 class NewtonBackend:
     """Own one finalized Newton model and its native state and control buffers."""
 
     def __init__(self, cfg: NewtonBackendCfg):
         builder = SimulationContext.instance().get_or_create_backend(NewtonBuilderCfg(physics_cfg=cfg.physics_cfg))
-        self.model = builder.finalize(device=cfg.device)
+        with _maybe_wedojo_sdf_cache_scope():
+            self.model = builder.finalize(device=cfg.device)
         self.particle_ranges: dict[str, tuple[int, int]] = {}
         # Newton 1.6 preserves groups through builder replication but not finalization.
         # Remove this snapshot when the pinned Newton includes newton-physics/newton#3326.
@@ -575,6 +704,9 @@ class NewtonManager(PhysicsManager):
     _pending_extended_state_attributes: set[str] = set()
     _active_extended_state_attributes: set[str] = set()
     _pending_extended_contact_attributes: set[str] = set()
+    _active_extended_contact_attributes: set[str] = set()
+    _pending_observables: set[str] = set()
+    _active_observables: set[str] = set()
     _report_contacts: bool = False
     _supports_contact_sensors: bool = True
 
@@ -619,7 +751,16 @@ class NewtonManager(PhysicsManager):
     _ignored_model_changes: dict[int, str] = {}
     _warned_model_changes: set[int] = set()
 
-    # Solver overflow observable subscription and cross-substep retention
+    # Unified solver observables container (body_qdd, body_parent_f, contact_f, qfrc_actuator, overflow)
+    # and cross-substep overflow retention.
+    _solver_observables: Any | None = None
+    _solver_observables_owner: SolverBase | None = None
+    _observable_solver_override: SolverBase | None = None
+    _notify_model_changed_delegates: tuple[SolverBase, ...] = ()
+    _solver_observables_contacts: Contacts | None = None
+    _solver_observables_kinds: frozenset[str] = frozenset()
+    _solver_observables_requested_kinds: frozenset[str] = frozenset()
+    _solver_observables_requested_contacts: Contacts | None = None
     _overflow_observables: Any | None = None
     _overflow_accum: wp.array | None = None
     _overflow_slot_count: int = 0
@@ -700,6 +841,17 @@ class NewtonManager(PhysicsManager):
             NewtonManager._collision_pipeline = None
             NewtonManager._contacts = None
             NewtonManager._solver = None
+            NewtonManager._observable_solver_override = None
+            NewtonManager._notify_model_changed_delegates = ()
+            NewtonManager._solver_observables = None
+            NewtonManager._solver_observables_owner = None
+            NewtonManager._solver_observables_contacts = None
+            NewtonManager._solver_observables_kinds = frozenset()
+            NewtonManager._solver_observables_requested_kinds = frozenset()
+            NewtonManager._solver_observables_requested_contacts = None
+            NewtonManager._active_observables = set()
+            NewtonManager._active_extended_state_attributes = set()
+            NewtonManager._active_extended_contact_attributes = set()
             NewtonManager._overflow_observables = None
             NewtonManager._overflow_accum = None
             NewtonManager._overflow_slot_count = 0
@@ -709,6 +861,13 @@ class NewtonManager(PhysicsManager):
             NewtonManager._eval_fk = _eval_fk_unbound
             NewtonManager._reset_solver_internals_delegate = _reset_solver_internals_unbound
             NewtonManager._adapter = None
+            # Clear sensors bound to the destroyed model so hard reset never updates or
+            # returns stale sensor handles against the new backend.
+            NewtonManager._newton_contact_sensors = {}
+            NewtonManager._newton_frame_transform_sensors = []
+            NewtonManager._newton_imu_sensors = []
+            NewtonManager._report_contacts = False
+            NewtonManager._supports_contact_sensors = True
             if NewtonManager.backend is not None:
                 SimulationContext.instance().close_backend(NewtonManager.backend)
                 NewtonManager.backend = None
@@ -816,17 +975,7 @@ class NewtonManager(PhysicsManager):
             return
 
         # Notify solver of model changes
-        if cls._model_changes:
-            with wp.ScopedDevice(PhysicsManager._device):
-                merged_flags = 0
-                for change in cls._model_changes:
-                    if change in cls._ignored_model_changes and change not in cls._warned_model_changes:
-                        logger.warning(cls._ignored_model_changes[change])
-                        cls._warned_model_changes.add(change)
-                    merged_flags |= int(change)
-                if merged_flags:
-                    cls._solver.notify_model_changed(merged_flags)
-                NewtonManager._model_changes = set()
+        cls.flush_model_changes()
 
         # Reset-authored state and persistent solver resources must be ready before capture.
         # forward() also resets solver internals for the worlds flagged since the last boundary.
@@ -851,7 +1000,9 @@ class NewtonManager(PhysicsManager):
             for cb in cls._post_actuator_callbacks:
                 cb()
 
-            if use_graph:
+            # Re-check _graph after eager callbacks in case a callback invalidated it
+            # (for example via dynamic sensor or observable registration).
+            if use_graph and cls._graph is not None:
                 wp.capture_launch(cls._graph)
             else:
                 with wp.ScopedDevice(device):
@@ -910,6 +1061,8 @@ class NewtonManager(PhysicsManager):
         """Clear all Newton-specific state (callbacks cleared by super().close())."""
         NewtonManager._num_envs = None
         NewtonManager._solver = None
+        NewtonManager._observable_solver_override = None
+        NewtonManager._notify_model_changed_delegates = ()
         NewtonManager._use_single_state = None
         NewtonManager._supports_rigid_body_force_input = False
         NewtonManager._contacts = None
@@ -917,6 +1070,12 @@ class NewtonManager(PhysicsManager):
         NewtonManager._solver_owns_collision_pipeline = False
         NewtonManager._ignored_model_changes = {}
         NewtonManager._warned_model_changes = set()
+        NewtonManager._solver_observables = None
+        NewtonManager._solver_observables_owner = None
+        NewtonManager._solver_observables_contacts = None
+        NewtonManager._solver_observables_kinds = frozenset()
+        NewtonManager._solver_observables_requested_kinds = frozenset()
+        NewtonManager._solver_observables_requested_contacts = None
         NewtonManager._overflow_observables = None
         NewtonManager._overflow_accum = None
         NewtonManager._overflow_slot_count = 0
@@ -964,6 +1123,9 @@ class NewtonManager(PhysicsManager):
         NewtonManager._pending_extended_state_attributes = set()
         NewtonManager._active_extended_state_attributes = set()
         NewtonManager._pending_extended_contact_attributes = set()
+        NewtonManager._active_extended_contact_attributes = set()
+        NewtonManager._pending_observables = set()
+        NewtonManager._active_observables = set()
         for key in [key for key in NewtonManager.views if key[0] is NewtonManager]:
             del NewtonManager.views[key]
         cls._solver_specific_clear()
@@ -1067,30 +1229,84 @@ class NewtonManager(PhysicsManager):
         return label
 
     @classmethod
+    def _observable_solver(cls) -> SolverBase | None:
+        """Return the concrete solver that owns observables (including composite manager overrides)."""
+        if NewtonManager._observable_solver_override is not None:
+            return NewtonManager._observable_solver_override
+        return cls._solver
+
+    @classmethod
+    def _notify_solvers(cls) -> tuple[SolverBase, ...]:
+        """Return concrete solver target(s) that must receive ``notify_model_changed``."""
+        if NewtonManager._notify_model_changed_delegates:
+            return tuple(sub for sub in NewtonManager._notify_model_changed_delegates if sub is not None)
+        return (cls._solver,) if cls._solver is not None else ()
+
+    @classmethod
+    def request_observable(cls, kind: str) -> None:
+        """Request a solver observable kind (e.g. ``"body_qdd"``, ``"body_parent_f"``, ``"contact_f"``).
+
+        Sensors and consumers may call this during ``__init__`` (before model finalization)
+        or dynamically after solver initialization. Requested kinds supported by the active
+        solver are allocated into :meth:`get_observables` and populated by ``solver.step()``.
+        """
+        kind_str = str(kind)
+        solver = cls._observable_solver()
+        if solver is not None:
+            obs_kind_cls = getattr(solver, "ObservableKind", getattr(SolverBase, "ObservableKind", None))
+            contact_f_kind = getattr(obs_kind_cls, "CONTACT_F", "contact_f")
+            if kind_str in ("contact_f", contact_f_kind) and not NewtonManager._supports_contact_sensors:
+                raise NotImplementedError(
+                    "Contact-indexed solver observables ('contact_f') are not supported by the active coupled solver "
+                    "because its rigid contacts are not exported into manager contacts."
+                )
+            dev = getattr(getattr(solver, "model", None), "device", None)
+            if cls._is_device_capturing(dev):
+                raise RuntimeError(
+                    f"Cannot dynamically request solver observable {kind_str!r} while CUDA graph capture is active."
+                )
+        NewtonManager._pending_observables.add(kind_str)
+        if solver is not None:
+            NewtonManager._active_observables.add(kind_str)
+            if kind_str in _SENSOR_STAGE_STATE_ATTRIBUTES:
+                NewtonManager._active_extended_state_attributes.add(kind_str)
+            if cls._solver_observables_need_reinit(solver):
+                prev_obs = cls._solver_observables
+                cls._initialize_solver_observables()
+                if cls._solver_observables is not prev_obs and cls._graph is not None:
+                    cls._invalidate_graph()
+
+    @classmethod
     def request_extended_state_attribute(cls, attr: str) -> None:
         """Request an extended state attribute (e.g. ``"body_qdd"``).
 
         Sensors call this during ``__init__``, before model finalization.
-        Attributes are forwarded to the builder in :meth:`start_simulation`
-        so that subsequent ``model.state()`` calls allocate them.
+        On Newton 1.8+, known attributes are also mapped to solver observable kinds
+        and forwarded to ``builder.request_state_attributes`` only when available.
 
         Args:
-            attr: State attribute name (must be in ``State.EXTENDED_ATTRIBUTES``).
+            attr: State attribute name (e.g. ``"body_qdd"``, ``"body_parent_f"``).
         """
         cls._pending_extended_state_attributes.add(attr)
+        obs_kind = _STATE_ATTR_TO_OBSERVABLE_KIND.get(attr)
+        if obs_kind is not None:
+            NewtonManager._pending_observables.add(obs_kind)
 
     @classmethod
     def request_extended_contact_attribute(cls, attr: str) -> None:
         """Request an extended contact attribute (e.g. ``"force"``).
 
         Sensors call this during ``__init__``, before model finalization.
-        Attributes are forwarded to the model in :meth:`start_simulation`
-        so that subsequent ``Contacts`` creation includes them.
+        On Newton 1.8+, ``"force"`` is also mapped to ``ObservableKind.CONTACT_F``
+        and forwarded to ``builder.request_contact_attributes`` only when available.
 
         Args:
             attr: Contact attribute name.
         """
         cls._pending_extended_contact_attributes.add(attr)
+        obs_kind = _CONTACT_ATTR_TO_OBSERVABLE_KIND.get(attr)
+        if obs_kind is not None:
+            NewtonManager._pending_observables.add(obs_kind)
 
     @classmethod
     def _cl_inject_sites(
@@ -1158,8 +1374,255 @@ class NewtonManager(PhysicsManager):
         return global_site_indices, source_site_indices, env_root_sites
 
     @classmethod
-    def add_model_change(cls, change: ModelFlags) -> None:
-        """Register a model change to notify the solver."""
+    def _is_device_capturing(cls, device: Any = None) -> bool:
+        """Return whether the active Warp CUDA stream/device is currently recording a graph."""
+        dev = device if device is not None else PhysicsManager._device
+        if dev is None and cls._solver is not None:
+            dev = getattr(getattr(cls._solver, "model", None), "device", None)
+        if dev is None:
+            return False
+        if isinstance(dev, str):
+            try:
+                dev = wp.get_device(dev)
+            except Exception:
+                return False
+        if not getattr(dev, "is_cuda", False):
+            return False
+        if getattr(dev, "is_capturing", False):
+            return True
+        stream = getattr(dev, "stream", None)
+        return bool(stream is not None and getattr(stream, "is_capturing", False))
+
+    @classmethod
+    def get_attribute_notify_flags(
+        cls,
+        attr_name: str,
+        *,
+        model: Model | None = None,
+    ) -> ModelFlags | int | None:
+        """Resolve ``ModelFlags`` required after editing a model attribute in place.
+
+        Delegates to ``Model.get_attribute_notify_flags(attr_name)`` on Newton 1.9+
+        and falls back to the reviewed built-in attribute map on installed Newton 1.8.
+        Returns ``0`` / ``ModelFlags.NONE`` when solvers read the attribute every step,
+        or ``None`` when no flag covers the attribute (solver rebuild required).
+        """
+        target_model = model if model is not None else cls.get_model()
+        if target_model is None:
+            raise RuntimeError("Newton model is not initialized.")
+        native_fn = getattr(target_model, "get_attribute_notify_flags", None)
+        if callable(native_fn):
+            return native_fn(attr_name)
+        namespace, sep, attribute = attr_name.rpartition(":")
+        owner = getattr(target_model, namespace, None) if sep else target_model
+        if owner is None or not hasattr(owner, attribute):
+            raise KeyError(f"No model attribute '{attr_name}' exists")
+        if attr_name in _FALLBACK_MODEL_ATTRIBUTE_NOTIFY_FLAGS:
+            raw_flags = _FALLBACK_MODEL_ATTRIBUTE_NOTIFY_FLAGS[attr_name]
+            try:
+                return ModelFlags(raw_flags)
+            except ValueError:
+                return int(raw_flags)
+        if sep and namespace == "mpm":
+            try:
+                return ModelFlags(_PARTICLE_PROPERTIES_FLAG)
+            except ValueError:
+                return int(_PARTICLE_PROPERTIES_FLAG)
+        return None
+
+    @classmethod
+    def is_notify_model_changed_graphable(
+        cls,
+        flags: ModelFlags | int,
+        *,
+        solver: SolverBase | None = None,
+    ) -> bool:
+        """Return whether ``solver.notify_model_changed(flags)`` is safe inside CUDA graph capture.
+
+        Delegates to ``SolverBase.is_notify_model_changed_graphable(flags)`` when present
+        (Newton 1.9+) and uses a conservative fallback on installed Newton 1.8 (graphable
+        only for zero flags or solvers using the no-op base ``notify_model_changed``).
+        """
+        flags_int = int(flags)
+        if flags_int == 0:
+            return True
+        if solver is None:
+            targets = cls._notify_solvers()
+            if not targets:
+                return False
+            return all(cls.is_notify_model_changed_graphable(flags_int, solver=sub) for sub in targets)
+        target_solver = solver
+        graphable_fn = getattr(target_solver, "is_notify_model_changed_graphable", None)
+        if callable(graphable_fn):
+            return bool(graphable_fn(flags_int))
+        notify_fn = getattr(target_solver, "notify_model_changed", None)
+        if (
+            notify_fn is None
+            or getattr(type(target_solver), "notify_model_changed", None) is SolverBase.notify_model_changed
+        ):
+            return True
+        return False
+
+    @classmethod
+    def classify_model_change(
+        cls,
+        change: ModelFlags | int | str,
+        *,
+        model: Model | None = None,
+        solver: SolverBase | None = None,
+    ) -> dict[str, Any]:
+        """Classify a model edit (attribute name or ``ModelFlags``) by CUDA graph compatibility."""
+        attr_name: str | None = None
+        if isinstance(change, str):
+            attr_name = change
+            resolved = cls.get_attribute_notify_flags(change, model=model)
+            if resolved is None:
+                return {
+                    "attribute": attr_name,
+                    "flags": None,
+                    "category": "rebuild_required",
+                    "graphable": False,
+                    "requires_graph_invalidation": True,
+                }
+            flags_int = int(resolved)
+        else:
+            flags_int = int(change)
+        if flags_int == 0:
+            return {
+                "attribute": attr_name,
+                "flags": 0,
+                "category": "none",
+                "graphable": True,
+                "requires_graph_invalidation": False,
+            }
+        graphable = cls.is_notify_model_changed_graphable(flags_int, solver=solver)
+        return {
+            "attribute": attr_name,
+            "flags": flags_int,
+            "category": "graphable" if graphable else "non_graphable",
+            "graphable": graphable,
+            "requires_graph_invalidation": not graphable,
+        }
+
+    @classmethod
+    def assert_notify_model_changed_graphable(cls, change: ModelFlags | int | str) -> None:
+        """Preflight capture graphability before enqueueing mutations that require notification."""
+        targets = cls._notify_solvers()
+        if not targets:
+            return
+        info = cls.classify_model_change(change)
+        if info["category"] == "rebuild_required":
+            raise ValueError(
+                f"Model attribute {change!r} has no notify_model_changed flag; rebuild the solver instead."
+            )
+        flags_int = int(info["flags"])
+        if flags_int == 0:
+            return
+        solver_dev = getattr(getattr(targets[0], "model", None), "device", None)
+        dev = solver_dev if solver_dev is not None else PhysicsManager._device
+        if cls._is_device_capturing(dev) and not info["graphable"]:
+            solver_names = ", ".join(type(sub).__name__ for sub in targets)
+            raise RuntimeError(
+                f"{solver_names}.notify_model_changed(0x{flags_int:x}) is not CUDA-graph "
+                "capturable; execute outside graph capture and recapture."
+            )
+
+    @classmethod
+    def notify_model_changed(
+        cls,
+        change: ModelFlags | int | str,
+        *,
+        invalidate_graph_on_non_graphable: bool = True,
+    ) -> dict[str, Any]:
+        """Notify the active solver immediately with CUDA graphability gating.
+
+        Non-graphable notifications raise inside CUDA graph capture and invalidate
+        any cached step graph when executed outside capture so the next step recaptures.
+        """
+        info = cls.classify_model_change(change)
+        if info["category"] == "rebuild_required":
+            raise ValueError(
+                f"Model attribute {change!r} has no notify_model_changed flag; rebuild the solver instead."
+            )
+        flags_int = int(info["flags"])
+        targets = cls._notify_solvers()
+        if flags_int == 0 or not targets:
+            return info
+        solver_dev = getattr(getattr(targets[0], "model", None), "device", None)
+        dev = solver_dev if solver_dev is not None else PhysicsManager._device
+        capturing = cls._is_device_capturing(dev)
+        if capturing and not info["graphable"]:
+            solver_names = ", ".join(type(sub).__name__ for sub in targets)
+            raise RuntimeError(
+                f"{solver_names}.notify_model_changed(0x{flags_int:x}) is not CUDA-graph "
+                "capturable; execute outside graph capture and recapture."
+            )
+        device_ctx = wp.ScopedDevice(dev) if dev is not None else contextlib.nullcontext()
+        with device_ctx:
+            for sub in targets:
+                sub.notify_model_changed(flags_int)
+        if (
+            not capturing
+            and invalidate_graph_on_non_graphable
+            and info["requires_graph_invalidation"]
+            and cls._graph is not None
+        ):
+            cls._invalidate_graph()
+        return info
+
+    @classmethod
+    def flush_model_changes(cls) -> int:
+        """Flush queued model change notifications with graphability gating and invalidation."""
+        if not cls._model_changes:
+            return 0
+        merged_flags = 0
+        for change in cls._model_changes:
+            if change in cls._ignored_model_changes and change not in cls._warned_model_changes:
+                logger.warning(cls._ignored_model_changes[change])
+                cls._warned_model_changes.add(change)
+            merged_flags |= int(change)
+        targets = cls._notify_solvers()
+        if merged_flags and targets:
+            solver_dev = getattr(getattr(targets[0], "model", None), "device", None)
+            dev = solver_dev if solver_dev is not None else PhysicsManager._device
+            capturing = cls._is_device_capturing(dev)
+            graphable = cls.is_notify_model_changed_graphable(merged_flags)
+            if capturing and not graphable:
+                raise RuntimeError(
+                    f"Cannot flush non-graphable model changes 0x{merged_flags:x} during CUDA graph capture; "
+                    "flush outside graph capture and recapture."
+                )
+            device_ctx = wp.ScopedDevice(dev) if dev is not None else contextlib.nullcontext()
+            with device_ctx:
+                for sub in targets:
+                    sub.notify_model_changed(merged_flags)
+            if not capturing and not graphable and cls._graph is not None:
+                cls._invalidate_graph()
+        NewtonManager._model_changes = set()
+        return merged_flags
+
+    @classmethod
+    def add_model_change(cls, change: ModelFlags | int | str) -> None:
+        """Register a model change (``ModelFlags`` bitmask or model attribute name) to notify the solver."""
+        if isinstance(change, str):
+            resolved = cls.get_attribute_notify_flags(change)
+            if resolved is None:
+                raise ValueError(
+                    f"Model attribute {change!r} has no notify_model_changed flag; rebuild the solver instead."
+                )
+            if int(resolved) == 0:
+                return
+            change = resolved
+        if int(change) == 0:
+            return
+        if cls._is_device_capturing():
+            if cls._solver is None or not cls.is_notify_model_changed_graphable(change):
+                raise RuntimeError(
+                    f"Cannot notify non-graphable model change 0x{int(change):x} during CUDA graph capture; "
+                    "apply the model change outside capture and recapture."
+                )
+            cls._solver.notify_model_changed(int(change))
+            return
         cls._model_changes.add(change)
 
     @classmethod
@@ -1345,15 +1808,36 @@ class NewtonManager(PhysicsManager):
         device = PhysicsManager._device
         logger.info(f"Finalizing model on device: {device}")
         builder.up_axis = Axis.from_string(cls._up_axis)
-        # Forward pending extended attribute requests to builder and clear them. The requests are
-        # retained because initialize_solver() runs afterwards and must know which sensors depend
-        # on state that MuJoCo's sensor stage fills.
+        # Forward pending extended attribute / observable requests and clear pending sets.
+        # Active sets are retained because initialize_solver() runs afterwards and must know
+        # which observables to allocate and which sensors depend on MuJoCo's sensor stage.
+        if cls._pending_observables:
+            NewtonManager._active_observables |= cls._pending_observables
+            NewtonManager._active_extended_state_attributes |= (
+                cls._pending_observables & _SENSOR_STAGE_STATE_ATTRIBUTES
+            )
+            NewtonManager._pending_observables = set()
         if cls._pending_extended_state_attributes:
-            builder.request_state_attributes(*cls._pending_extended_state_attributes)
+            request_state_attrs = getattr(builder, "request_state_attributes", None)
+            if callable(request_state_attrs):
+                request_state_attrs(*sorted(cls._pending_extended_state_attributes))
             NewtonManager._active_extended_state_attributes |= cls._pending_extended_state_attributes
+            for attr in cls._pending_extended_state_attributes:
+                obs_kind = _STATE_ATTR_TO_OBSERVABLE_KIND.get(attr)
+                if obs_kind is not None:
+                    NewtonManager._active_observables.add(obs_kind)
             NewtonManager._pending_extended_state_attributes = set()
         cls._prepare_builder_for_finalize(builder)
-        builder.request_contact_attributes(*sorted(cls._pending_extended_contact_attributes))
+        if cls._pending_extended_contact_attributes:
+            request_contact_attrs = getattr(builder, "request_contact_attributes", None)
+            if callable(request_contact_attrs):
+                request_contact_attrs(*sorted(cls._pending_extended_contact_attributes))
+            NewtonManager._active_extended_contact_attributes |= cls._pending_extended_contact_attributes
+            for attr in cls._pending_extended_contact_attributes:
+                obs_kind = _CONTACT_ATTR_TO_OBSERVABLE_KIND.get(attr)
+                if obs_kind is not None:
+                    NewtonManager._active_observables.add(obs_kind)
+            NewtonManager._pending_extended_contact_attributes = set()
         with Timer(
             name="newton_finalize_builder",
             msg="Finalize builder took:",
@@ -1367,7 +1851,6 @@ class NewtonManager(PhysicsManager):
             if cls._num_envs is not None:
                 cls.backend.model.num_envs = cls._num_envs
             NewtonManager._num_envs = cls.backend.model.num_envs
-        NewtonManager._pending_extended_contact_attributes = set()
         # The initial body-state update from joint coordinates is deferred to the tail of
         # initialize_solver(), where it runs through the solver-specialized FK delegate after the solver is initialized.
 
@@ -1636,6 +2119,28 @@ class NewtonManager(PhysicsManager):
         return pipeline_args
 
     @classmethod
+    def _create_contacts(
+        cls,
+        rigid_contact_max: int,
+        soft_contact_max: int = 0,
+        *,
+        device: Any = None,
+    ) -> Contacts:
+        """Construct a ``Contacts`` container compatible with both Newton 1.8 and 1.9."""
+        kwargs: dict[str, Any] = {
+            "rigid_contact_max": rigid_contact_max,
+            "soft_contact_max": soft_contact_max,
+            "device": PhysicsManager._device if device is None else device,
+        }
+        model = cls.backend.model if cls.backend is not None else None
+        get_req = getattr(model, "get_requested_contact_attributes", None) if model is not None else None
+        if callable(get_req) and "requested_attributes" in inspect.signature(Contacts.__init__).parameters:
+            req_attrs = get_req()
+            if req_attrs:
+                kwargs["requested_attributes"] = req_attrs
+        return Contacts(**kwargs)
+
+    @classmethod
     def _initialize_contacts(cls) -> None:
         """Initialize contacts using Newton's :class:`CollisionPipeline`.
 
@@ -1657,7 +2162,11 @@ class NewtonManager(PhysicsManager):
             pipeline_args["broad_phase"] = cls._collision_pipeline.broad_phase_mode
             if pipeline_args["broad_phase"] in ("sap", "nxn"):
                 pipeline_args["shape_pairs_max"] = cls._collision_pipeline.shape_pairs_max
-        pipeline_args["deterministic"] = cls._deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED
+        NewtonManager._collision_deterministic_mode = merge_collision_deterministic(
+            pipeline_args,
+            cls._deterministic_mode,
+            cls._collision_cfg,
+        )
         if cls._collision_pipeline is None:
             NewtonManager._collision_pipeline = CollisionPipeline(cls.backend.model, **pipeline_args)
         if cls._contacts is None:
@@ -1672,7 +2181,7 @@ class NewtonManager(PhysicsManager):
             if _solver is not None and hasattr(_solver, "get_max_contact_count"):
                 _need = _solver.get_max_contact_count()
                 if _need > NewtonManager._contacts.rigid_contact_max:
-                    if cls._deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED:
+                    if pipeline_args.get("deterministic"):
                         # In deterministic mode, CollisionPipeline sizes _sort_key_array from rigid_contact_max at
                         # construction. Rebuild so the sort and contact buffers retain matching capacity; replacing
                         # Contacts alone would leave the sorting buffer undersized.
@@ -1680,11 +2189,10 @@ class NewtonManager(PhysicsManager):
                         NewtonManager._collision_pipeline = CollisionPipeline(cls.backend.model, **pipeline_args)
                         NewtonManager._contacts = cls._collision_pipeline.contacts()
                     else:
-                        NewtonManager._contacts = Contacts(
+                        NewtonManager._contacts = cls._create_contacts(
                             rigid_contact_max=_need,
                             soft_contact_max=0,
                             device=PhysicsManager._device,
-                            requested_attributes=cls.backend.model.get_requested_contact_attributes(),
                         )
 
     # ----- Solver construction (subclass contract) ------------------------
@@ -1773,7 +2281,9 @@ class NewtonManager(PhysicsManager):
                 "internal sensor computation is enabled. Set MJWarpSolverCfg.disable_sensors=True or disable "
                 "deterministic mode."
             )
-        blocked = cls._active_extended_state_attributes & _SENSOR_STAGE_STATE_ATTRIBUTES
+        blocked = (
+            cls._active_extended_state_attributes | cls._active_observables | cls._pending_observables
+        ) & _SENSOR_STAGE_STATE_ATTRIBUTES
         if isinstance(solver_cfg, MJWarpSolverCfg) and blocked:
             sensors = sorted({_SENSORS_BY_STATE_ATTRIBUTE[attr] for attr in blocked})
             raise ValueError(
@@ -1829,47 +2339,229 @@ class NewtonManager(PhysicsManager):
         }[deterministic_mode]
 
     @classmethod
-    def _initialize_overflow_observables(cls) -> None:
-        """Allocate solver overflow observables and cross-substep retention buffer when supported."""
+    def _desired_solver_observable_spec(cls, solver: SolverBase) -> tuple[frozenset[str], Contacts | None]:
+        """Compute the supported observable kinds and contact layout required for ``solver``."""
+        supported = getattr(solver, "supported_observables", ())
+        if not supported or not callable(getattr(solver, "observables", None)):
+            return frozenset(), None
+        obs_kind_cls = getattr(solver, "ObservableKind", getattr(SolverBase, "ObservableKind", None))
+        overflow_kind = getattr(obs_kind_cls, "OVERFLOW", None)
+        body_qdd_kind = getattr(obs_kind_cls, "BODY_QDD", "body_qdd")
+        body_parent_f_kind = getattr(obs_kind_cls, "BODY_PARENT_F", "body_parent_f")
+        contact_f_kind = getattr(obs_kind_cls, "CONTACT_F", "contact_f")
+        qfrc_actuator_kind = getattr(obs_kind_cls, "QFRC_ACTUATOR", "qfrc_actuator")
+
+        requested: set[str] = set(cls._active_observables) | set(cls._pending_observables)
+        if overflow_kind is not None:
+            requested.add(overflow_kind)
+        if cls._newton_imu_sensors:
+            requested.add(body_qdd_kind)
+        for attr in cls._active_extended_state_attributes:
+            mapped = _STATE_ATTR_TO_OBSERVABLE_KIND.get(attr)
+            if mapped == "body_qdd":
+                requested.add(body_qdd_kind)
+            elif mapped == "body_parent_f":
+                requested.add(body_parent_f_kind)
+            elif mapped == "qfrc_actuator":
+                requested.add(qfrc_actuator_kind)
+        if cls._report_contacts or any(
+            _CONTACT_ATTR_TO_OBSERVABLE_KIND.get(attr) == "contact_f"
+            for attr in cls._active_extended_contact_attributes
+        ):
+            requested.add(contact_f_kind)
+
+        kinds = frozenset(kind for kind in requested if kind in supported)
+        obs_contacts: Contacts | None = None
+        if contact_f_kind in kinds:
+            if not NewtonManager._supports_contact_sensors:
+                kinds = kinds.difference({contact_f_kind})
+            else:
+                if (
+                    getattr(solver, "collision_pipeline", None) is not None
+                    and getattr(solver, "contacts", None) is not None
+                ):
+                    obs_contacts = solver.contacts
+                else:
+                    obs_contacts = cls._contacts
+                if obs_contacts is None:
+                    kinds = kinds.difference({contact_f_kind})
+        return kinds, obs_contacts
+
+    @classmethod
+    def _solver_observables_need_reinit(cls, solver: SolverBase) -> bool:
+        """Return whether ``solver`` observables must be (re-)initialized for the current request spec."""
+        desired_kinds, desired_contacts = cls._desired_solver_observable_spec(solver)
+        return (
+            cls._solver_observables_owner is not solver
+            or cls._overflow_owner is not solver
+            or cls._solver_observables_requested_kinds != desired_kinds
+            or cls._solver_observables_requested_contacts is not desired_contacts
+        )
+
+    @staticmethod
+    def _copy_preserved_observable_arrays(
+        prev_obs: Any,
+        new_obs: Any,
+        *,
+        preserve_contact_fields: bool,
+    ) -> None:
+        """Copy compatible Warp array values from ``prev_obs`` into ``new_obs`` on dynamic expansion."""
+        obs_fields_fn = getattr(type(new_obs), "_observable_fields", None)
+        contact_freq = getattr(getattr(Model, "AttributeFrequency", None), "CONTACT", None)
+        if callable(obs_fields_fn):
+            candidates = [
+                (field_name, contact_freq is not None and getattr(spec, "frequency", None) == contact_freq)
+                for field_name, spec in obs_fields_fn().values()
+            ]
+        else:
+            candidates = [
+                (name, name == "contact_f")
+                for name, value in vars(new_obs).items()
+                if not name.startswith("_") and isinstance(value, wp.array)
+            ]
+        for field_name, is_contact_field in candidates:
+            if is_contact_field and not preserve_contact_fields:
+                continue
+            old_arr = getattr(prev_obs, field_name, None)
+            new_arr = getattr(new_obs, field_name, None)
+            if (
+                isinstance(old_arr, wp.array)
+                and isinstance(new_arr, wp.array)
+                and old_arr is not new_arr
+                and old_arr.shape == new_arr.shape
+                and old_arr.dtype == new_arr.dtype
+                and old_arr.device == new_arr.device
+                and old_arr.size > 0
+            ):
+                wp.copy(new_arr, old_arr)
+
+    @classmethod
+    def _initialize_solver_observables(cls) -> None:
+        """Allocate unified solver observables (sensors, contact forces, overflow) when supported."""
+        solver = cls._observable_solver()
+        prev_obs = cls._solver_observables
+        prev_obs_owner = cls._solver_observables_owner
+        prev_obs_contacts = cls._solver_observables_contacts
+        prev_overflow_accum = cls._overflow_accum
+        prev_overflow_owner = cls._overflow_owner
+        same_obs_owner = solver is not None and prev_obs is not None and prev_obs_owner is solver
+        same_overflow_owner = solver is not None and prev_overflow_accum is not None and prev_overflow_owner is solver
+
+        NewtonManager._solver_observables = None
+        NewtonManager._solver_observables_owner = None
+        NewtonManager._solver_observables_contacts = None
+        NewtonManager._solver_observables_kinds = frozenset()
+        NewtonManager._solver_observables_requested_kinds = frozenset()
+        NewtonManager._solver_observables_requested_contacts = None
         NewtonManager._overflow_observables = None
         NewtonManager._overflow_accum = None
         NewtonManager._overflow_slot_count = 0
         NewtonManager._overflow_source_world_count = 0
         NewtonManager._overflow_is_shared_world = False
-        solver = cls._solver
+        NewtonManager._solver_observables_owner = solver
         NewtonManager._overflow_owner = solver
         if solver is None:
             return
-        obs_kind_cls = getattr(solver, "ObservableKind", None)
-        overflow_kind = getattr(obs_kind_cls, "OVERFLOW", None)
-        supported = getattr(solver, "supported_observables", ())
-        if overflow_kind is None or overflow_kind not in supported:
+
+        kinds, obs_contacts = cls._desired_solver_observable_spec(solver)
+        attempted_kinds = kinds
+        attempted_contacts = obs_contacts
+        if not kinds:
+            NewtonManager._solver_observables_requested_kinds = attempted_kinds
+            NewtonManager._solver_observables_requested_contacts = attempted_contacts
             return
-        obs = solver.observables({overflow_kind})
+
+        obs_kind_cls = getattr(solver, "ObservableKind", getattr(SolverBase, "ObservableKind", None))
+        overflow_kind = getattr(obs_kind_cls, "OVERFLOW", None)
+        contact_f_kind = getattr(obs_kind_cls, "CONTACT_F", "contact_f")
+        alloc_kinds = set(kinds)
+        try:
+            if contact_f_kind in alloc_kinds and obs_contacts is not None:
+                obs = solver.observables(alloc_kinds, contacts=obs_contacts)
+            else:
+                obs = solver.observables(alloc_kinds)
+        except Exception as exc:
+            # If contact-indexed allocation failed (e.g., undersized custom contacts), retry without CONTACT_F.
+            if contact_f_kind in alloc_kinds:
+                logger.warning("Disabling CONTACT_F observable allocation for %s: %s", type(solver).__name__, exc)
+                alloc_kinds.discard(contact_f_kind)
+                obs_contacts = None
+                if not alloc_kinds:
+                    NewtonManager._solver_observables_requested_kinds = attempted_kinds
+                    NewtonManager._solver_observables_requested_contacts = attempted_contacts
+                    return
+                obs = solver.observables(alloc_kinds)
+            else:
+                raise
+
+        new_obs_contacts = obs_contacts if contact_f_kind in alloc_kinds else None
+        if same_obs_owner:
+            cls._copy_preserved_observable_arrays(
+                prev_obs,
+                obs,
+                preserve_contact_fields=(prev_obs_contacts is new_obs_contacts),
+            )
+
+        NewtonManager._solver_observables = obs
+        NewtonManager._solver_observables_contacts = new_obs_contacts
+        NewtonManager._solver_observables_kinds = frozenset(alloc_kinds)
+        NewtonManager._solver_observables_requested_kinds = attempted_kinds
+        NewtonManager._solver_observables_requested_contacts = attempted_contacts
+
+        if overflow_kind is None or overflow_kind not in alloc_kinds:
+            return
         overflow_arr = getattr(obs, "overflow", None)
         if not isinstance(overflow_arr, wp.array) or overflow_arr.size == 0:
             return
+        # Handle both Newton 1.8 (world_count,) and Newton 1.9 (world_count + 1,) WORLD-frequency
+        # layouts where slot [-1] holds the global world -1. Never drop slot [-1].
         # FlattenedWorldMuJoCo and separate_worlds=False use mjw_data.nworld == 1:
-        # native overflow writes only to slot 0 rather than one slot per source world.
+        # local worlds share slot 0 while Newton 1.9 keeps global world -1 in slot [-1].
         mjw_data = getattr(solver, "mjw_data", None)
         nworld = getattr(mjw_data, "nworld", None) if mjw_data is not None else None
-        slot_count = int(overflow_arr.shape[0])
-        if nworld is not None:
-            slot_count = min(slot_count, int(nworld))
+        model = getattr(solver, "model", None)
+        if model is None and cls.backend is not None:
+            model = cls.backend.model
+        model_worlds = int(getattr(model, "world_count", 0) or 0)
+        arr_len = int(overflow_arr.shape[0])
+        has_global_slot = model_worlds > 0 and arr_len == model_worlds + 1
+        if has_global_slot:
+            slot_count = arr_len
+        else:
+            slot_count = arr_len
+            if nworld is not None:
+                slot_count = min(slot_count, int(nworld))
         if slot_count <= 0:
             return
         source_worlds = getattr(solver, "source_world_count", None)
         if source_worlds is None:
             source_worlds = cls._num_envs
-        if source_worlds is None and cls.backend is not None and cls.backend.model is not None:
-            source_worlds = cls.backend.model.world_count
+        if source_worlds is None and model_worlds > 0:
+            source_worlds = model_worlds
+        new_overflow_accum = wp.zeros(slot_count, dtype=wp.int32, device=overflow_arr.device)
+        if (
+            same_overflow_owner
+            and isinstance(prev_overflow_accum, wp.array)
+            and prev_overflow_accum.shape == new_overflow_accum.shape
+            and prev_overflow_accum.dtype == new_overflow_accum.dtype
+            and prev_overflow_accum.device == new_overflow_accum.device
+            and prev_overflow_accum.size > 0
+        ):
+            wp.copy(new_overflow_accum, prev_overflow_accum)
         NewtonManager._overflow_observables = obs
-        NewtonManager._overflow_accum = wp.zeros(slot_count, dtype=wp.int32, device=overflow_arr.device)
+        NewtonManager._overflow_accum = new_overflow_accum
         NewtonManager._overflow_slot_count = slot_count
         NewtonManager._overflow_source_world_count = int(source_worlds) if source_worlds is not None else slot_count
         NewtonManager._overflow_is_shared_world = (
-            slot_count == 1 and source_worlds is not None and int(source_worlds) > 1
+            source_worlds is not None
+            and int(source_worlds) > 1
+            and ((nworld is not None and int(nworld) == 1) or slot_count == 1)
         )
+
+    @classmethod
+    def _initialize_overflow_observables(cls) -> None:
+        """Allocate solver observables including overflow retention when supported."""
+        cls._initialize_solver_observables()
 
     @classmethod
     def _reset_step_overflow(cls) -> None:
@@ -1944,10 +2636,11 @@ class NewtonManager(PhysicsManager):
                     inputs=[world_mask, source_world_count, accum],
                     device=accum.device,
                 )
-        elif world_mask.shape[0] >= slot_count:
+        elif world_mask.shape[0] > 0:
+            clear_count = min(int(world_mask.shape[0]), slot_count)
             wp.launch(
                 _clear_masked_overflow,
-                dim=slot_count,
+                dim=clear_count,
                 inputs=[world_mask, accum],
                 device=accum.device,
             )
@@ -1983,10 +2676,11 @@ class NewtonManager(PhysicsManager):
             return False
         can_skip = getattr(solver, "_can_skip_fk", None)
         if callable(can_skip):
-            if not can_skip(backend.state_0, cls._overflow_observables):
+            active_obs = cls._solver_observables if cls._solver_observables is not None else cls._overflow_observables
+            if not can_skip(backend.state_0, active_obs):
                 return False
             if not cls._use_single_state and backend.state_1 is not None:
-                if not can_skip(backend.state_1, cls._overflow_observables):
+                if not can_skip(backend.state_1, active_obs):
                     return False
         return True
 
@@ -2006,30 +2700,42 @@ class NewtonManager(PhysicsManager):
         Default invokes :attr:`_solver` once.  Subclasses can override to
         batch multiple solvers within a single substep.
         """
-        if cls._overflow_owner is not cls._solver and cls._solver is not None:
-            dev = getattr(getattr(cls._solver, "model", None), "device", None)
-            if dev is None or not dev.is_capturing:
-                cls._initialize_overflow_observables()
-        overflow_obs = cls._overflow_observables
+        solver = cls._solver
+        if solver is not None and cls._solver_observables_need_reinit(solver):
+            dev = getattr(getattr(solver, "model", None), "device", None)
+            if not cls._is_device_capturing(dev):
+                cls._initialize_solver_observables()
+        obs = cls._solver_observables if cls._solver_observables is not None else cls._overflow_observables
+        step_contacts = contacts
+        if (
+            obs is not None
+            and step_contacts is None
+            and getattr(solver, "collision_pipeline", None) is None
+            and getattr(obs, "contacts", None) is not None
+        ):
+            step_contacts = obs.contacts
         step_kwargs: dict[str, Any] = {}
         if skip_fk:
             step_kwargs["skip_fk"] = True
-        if overflow_obs is not None:
-            step_kwargs["observables"] = overflow_obs
-            cls._solver.step(state_0, state_1, control, contacts, substep_dt, **step_kwargs)
+        if obs is not None:
+            step_kwargs["observables"] = obs
+            solver.step(state_0, state_1, control, step_contacts, substep_dt, **step_kwargs)
+            overflow_arr = getattr(obs, "overflow", None)
             accum = cls._overflow_accum
             slot_count = cls._overflow_slot_count
-            if accum is not None and slot_count > 0:
-                wp.launch(
-                    _or_overflow_masks,
-                    dim=slot_count,
-                    inputs=[overflow_obs.overflow, accum],
-                    device=accum.device,
-                )
+            if overflow_arr is not None and accum is not None and slot_count > 0:
+                or_count = min(slot_count, int(overflow_arr.shape[0]), int(accum.shape[0]))
+                if or_count > 0:
+                    wp.launch(
+                        _or_overflow_masks,
+                        dim=or_count,
+                        inputs=[overflow_arr, accum],
+                        device=accum.device,
+                    )
         elif step_kwargs:
-            cls._solver.step(state_0, state_1, control, contacts, substep_dt, **step_kwargs)
+            solver.step(state_0, state_1, control, step_contacts, substep_dt, **step_kwargs)
         else:
-            cls._solver.step(state_0, state_1, control, contacts, substep_dt)
+            solver.step(state_0, state_1, control, step_contacts, substep_dt)
 
     @classmethod
     def _solver_specific_clear(cls) -> None:
@@ -2241,16 +2947,40 @@ class NewtonManager(PhysicsManager):
 
     @classmethod
     def _update_sensors(cls, contacts) -> None:
-        """Push latest state to all registered Newton sensors."""
+        """Push latest state and solver observables to all registered Newton sensors."""
+        obs = cls._solver_observables
         for sensor in cls._newton_frame_transform_sensors:
             sensor.update(cls.backend.state_0)
+        has_obs_body_qdd = obs is not None and getattr(obs, "body_qdd", None) is not None
         for sensor in cls._newton_imu_sensors:
-            sensor.update(cls.backend.state_0)
+            if has_obs_body_qdd:
+                try:
+                    sensor.update(cls.backend.state_0, observables=obs)
+                except TypeError:
+                    sensor.update(cls.backend.state_0)
+            else:
+                sensor.update(cls.backend.state_0)
         if cls._report_contacts:
-            eval_contacts = contacts if contacts is not None else cls._contacts
-            cls._solver.update_contacts(eval_contacts, cls.backend.state_0)
-            for sensor in cls._newton_contact_sensors.values():
-                sensor.update(cls.backend.state_0, eval_contacts)
+            has_obs_contact_f = obs is not None and getattr(obs, "contact_f", None) is not None
+            if has_obs_contact_f:
+                obs_contacts = getattr(obs, "contacts", None)
+                eval_contacts = (
+                    obs_contacts if obs_contacts is not None else (contacts if contacts is not None else cls._contacts)
+                )
+                if eval_contacts is not None:
+                    for sensor in cls._newton_contact_sensors.values():
+                        try:
+                            sensor.update(cls.backend.state_0, eval_contacts, observables=obs)
+                        except TypeError:
+                            sensor.update(cls.backend.state_0, eval_contacts)
+            else:
+                eval_contacts = contacts if contacts is not None else cls._contacts
+                if eval_contacts is not None:
+                    update_contacts = getattr(cls._solver, "update_contacts", None)
+                    if callable(update_contacts):
+                        update_contacts(eval_contacts, cls.backend.state_0)
+                    for sensor in cls._newton_contact_sensors.values():
+                        sensor.update(cls.backend.state_0, eval_contacts)
 
     # ------------------------------------------------------------------
     # Composite stepping routines
@@ -2345,6 +3075,11 @@ class NewtonManager(PhysicsManager):
     def get_contacts(cls) -> Contacts | None:
         """Get the current Newton contact buffer, if the active solver exposes one."""
         return cls._contacts
+
+    @classmethod
+    def get_observables(cls) -> Any | None:
+        """Get the active ``SolverBase.Observables`` container allocated by the solver, if any."""
+        return cls._solver_observables
 
     @classmethod
     def get_num_envs(cls) -> int:
@@ -2571,6 +3306,14 @@ class NewtonManager(PhysicsManager):
                 "Newton contact sensors are not yet supported by the active coupled solver because its "
                 "contact forces live in per-entry buffers."
             )
+        obs_solver = cls._observable_solver()
+        capture_dev = (
+            getattr(getattr(obs_solver, "model", None), "device", None)
+            or getattr(getattr(cls.backend, "model", None), "device", None)
+            or PhysicsManager._device
+        )
+        if cls._is_device_capturing(capture_dev):
+            raise RuntimeError("Cannot register a contact sensor while CUDA graph capture is active.")
         if body_names_expr is None and shape_names_expr is None:
             raise ValueError("At least one of body_names_expr or shape_names_expr must be provided")
         if body_names_expr is not None and shape_names_expr is not None:
@@ -2598,21 +3341,41 @@ class NewtonManager(PhysicsManager):
             synchronize="both",
             device=cls.get_device(),
         ):
-            sensor = NewtonContactSensor(
-                cls.backend.model,
-                sensing_bodies=_compile_label_pattern(body_names_expr),
-                sensing_shapes=_compile_label_pattern(shape_names_expr),
-                counterpart_bodies=_compile_label_pattern(contact_partners_body_expr),
-                counterpart_shapes=_compile_label_pattern(contact_partners_shape_expr),
-                measure_total=True,
-                verbose=verbose,
-            )
+            contact_sensor_kwargs: dict[str, Any] = {
+                "sensing_bodies": _compile_label_pattern(body_names_expr),
+                "sensing_shapes": _compile_label_pattern(shape_names_expr),
+                "counterpart_bodies": _compile_label_pattern(contact_partners_body_expr),
+                "counterpart_shapes": _compile_label_pattern(contact_partners_shape_expr),
+                "measure_total": True,
+                "verbose": verbose,
+            }
+            if "request_contact_attributes" in inspect.signature(NewtonContactSensor.__init__).parameters:
+                contact_sensor_kwargs["request_contact_attributes"] = False
+            sensor = NewtonContactSensor(cls.backend.model, **contact_sensor_kwargs)
 
         cls._newton_contact_sensors[sensor_key] = sensor
         NewtonManager._report_contacts = True
 
-        if cls._solver is not None and cls._contacts is not None and cls._contacts.force is None:
-            cls._initialize_contacts()
+        obs_solver = cls._observable_solver()
+        if obs_solver is not None:
+            if cls._contacts is None:
+                cls._initialize_contacts()
+            dev = getattr(getattr(obs_solver, "model", None), "device", None)
+            if not cls._is_device_capturing(dev):
+                if cls._solver_observables_need_reinit(obs_solver):
+                    cls._initialize_solver_observables()
+                # A newly registered sensor changes the Python sensor update list even when
+                # the solver observables container identity is unchanged, so invalidate any
+                # captured step graph to ensure the new sensor is updated on replay.
+                if cls._graph is not None:
+                    cls._invalidate_graph()
+            obs = cls._solver_observables
+            has_obs_contact_f = obs is not None and getattr(obs, "contact_f", None) is not None
+            if not has_obs_contact_f and cls._contacts is not None and getattr(cls._contacts, "force", None) is None:
+                req_fn = getattr(cls.backend.model, "request_contact_attributes", None)
+                if callable(req_fn):
+                    req_fn("force")
+                cls._initialize_contacts()
 
         return sensor_key
 
@@ -2630,6 +3393,14 @@ class NewtonManager(PhysicsManager):
         Returns:
             Index of the newly created sensor in :attr:`_newton_frame_transform_sensors`.
         """
+        obs_solver = cls._observable_solver()
+        capture_dev = (
+            getattr(getattr(obs_solver, "model", None), "device", None)
+            or getattr(getattr(cls.backend, "model", None), "device", None)
+            or PhysicsManager._device
+        )
+        if cls._is_device_capturing(capture_dev):
+            raise RuntimeError("Cannot register a frame transform sensor while CUDA graph capture is active.")
         sensor = SensorFrameTransform(
             cls.backend.model,
             shapes=shapes,
@@ -2637,6 +3408,9 @@ class NewtonManager(PhysicsManager):
         )
         idx = len(cls._newton_frame_transform_sensors)
         cls._newton_frame_transform_sensors.append(sensor)
+        dev = getattr(getattr(obs_solver, "model", None), "device", None) if obs_solver is not None else None
+        if cls._graph is not None and not cls._is_device_capturing(dev):
+            cls._invalidate_graph()
         logger.info(f"Added frame transform sensor (index={idx}, shapes={len(shapes)})")
         return idx
 
@@ -2655,12 +3429,31 @@ class NewtonManager(PhysicsManager):
         """
         if cls.backend is None:
             raise RuntimeError("add_imu_sensor called before model finalization (start_simulation).")
-        sensor = NewtonSensorIMU(
-            cls.backend.model,
-            sites=sites,
-            request_state_attributes=False,  # Already requested via NewtonManager
+        obs_solver = cls._observable_solver()
+        capture_dev = (
+            getattr(getattr(obs_solver, "model", None), "device", None)
+            or getattr(getattr(cls.backend, "model", None), "device", None)
+            or PhysicsManager._device
         )
+        if cls._is_device_capturing(capture_dev):
+            raise RuntimeError("Cannot register an IMU sensor while CUDA graph capture is active.")
+        imu_kwargs: dict[str, Any] = {"sites": sites}
+        if "request_state_attributes" in inspect.signature(NewtonSensorIMU.__init__).parameters:
+            imu_kwargs["request_state_attributes"] = False
+        sensor = NewtonSensorIMU(cls.backend.model, **imu_kwargs)
         idx = len(cls._newton_imu_sensors)
         cls._newton_imu_sensors.append(sensor)
+        NewtonManager._active_observables.add("body_qdd")
+        NewtonManager._active_extended_state_attributes.add("body_qdd")
+        obs_solver = cls._observable_solver()
+        if obs_solver is not None:
+            dev = getattr(getattr(obs_solver, "model", None), "device", None)
+            if not cls._is_device_capturing(dev):
+                if cls._solver_observables_need_reinit(obs_solver):
+                    cls._initialize_solver_observables()
+                # Invalidate any captured step graph even when body_qdd was already provisioned
+                # so the newly appended IMU sensor runs on subsequent graph replays.
+                if cls._graph is not None:
+                    cls._invalidate_graph()
         logger.info(f"Added IMU sensor (index={idx}, sites={len(sites)})")
         return idx

@@ -17,7 +17,11 @@ import json
 import re
 from typing import TYPE_CHECKING
 
-from isaacteleop.retargeting_engine.interface import BaseRetargeter, RetargeterIOType
+from .session_lifecycle import _get_capture_attr, _import_capture_submodule
+
+_retargeting_interface = _import_capture_submodule("retargeting_engine.interface")
+BaseRetargeter = _get_capture_attr(_retargeting_interface, "BaseRetargeter")
+RetargeterIOType = _get_capture_attr(_retargeting_interface, "RetargeterIOType")
 
 if TYPE_CHECKING:
     from isaacteleop.retargeting_engine.interface.retargeter_core_types import ComputeContext, RetargeterIO
@@ -177,14 +181,22 @@ class TeleopMessageProcessor(BaseRetargeter):
         return seq
 
     def input_spec(self) -> RetargeterIOType:
-        from isaacteleop.retargeting_engine.deviceio_source_nodes.deviceio_tensor_types import (
-            MessageChannelMessagesTrackedGroup,
+        tensor_types_mod = _import_capture_submodule("retargeting_engine.deviceio_source_nodes.deviceio_tensor_types")
+        MessageChannelMessagesTrackedGroup = _get_capture_attr(
+            tensor_types_mod, "MessageChannelMessagesTrackedGroup"
         )
 
         return {self.INPUT_MESSAGES: MessageChannelMessagesTrackedGroup()}
 
     def output_spec(self) -> RetargeterIOType:
-        from isaacteleop.teleop_session_manager.teleop_state_manager_types import bool_signal
+        state_types_mod = _import_capture_submodule(
+            "teleop_session_manager.teleop_state_manager_types",
+            "capture_session_manager.capture_state_manager_types",
+            "capture_session_manager.teleop_state_manager_types",
+            "session_manager.state_manager_types",
+            "session_manager.teleop_state_manager_types",
+        )
+        bool_signal = _get_capture_attr(state_types_mod, "bool_signal")
 
         return {
             "run_toggle": bool_signal("run_toggle"),

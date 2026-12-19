@@ -15,6 +15,8 @@ __all__ = [
     "KaminoMaterialsCfg",
     "KaminoPADMMCfg",
     "KaminoPADMMSolverCfg",
+    "KaminoSCCCfg",
+    "KaminoSCCSolverCfg",
     "MPMSolverCfg",
     "MJWarpSolverCfg",
     "NewtonCfg",
@@ -50,6 +52,8 @@ from .kamino_manager_cfg import (
     KaminoMaterialsCfg,
     KaminoPADMMCfg,
     KaminoPADMMSolverCfg,
+    KaminoSCCCfg,
+    KaminoSCCSolverCfg,
 )
 from .mjwarp_manager import NewtonMJWarpManager
 from .mjwarp_manager_cfg import MJWarpSolverCfg

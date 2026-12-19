@@ -34,6 +34,7 @@ from isaaclab_newton.cloner.newton_clone_utils import (
     add_deformable_from_usd,
     add_visual_deformables_to_sources,
     build_source_builders,
+    normalize_ignore_paths,
     replicate_builder_mapping,
 )
 from isaaclab_newton.physics import NewtonBuilderCfg, NewtonCfg, NewtonManager
@@ -187,12 +188,17 @@ def _replicate_newton(
                 )
     source_paths = list(dict.fromkeys(source for source in routed_sources if source in needed))
     # A parent source also owns deformables declared beneath it, even when the child has its own asset config.
+    # Anchor literal USD paths to exact prim + subtree regexes (B17) so ``re.match`` cannot collide
+    # with sibling prefixes (e.g. ``/World/box`` matching ``/World/box_2``) and sever articulations.
     entries = deformable_prototypes(stage, plan, exclude_paths=exclude_paths)
     if simulation:
-        ignore_paths = manager_cls._inject_terrain_heightfields(stage, builder, root_paths=import_paths)
-        ignore_paths.extend((*exclude_paths, *(entry.root_path for entry in entries)))
+        # Global terrain heightfields and PhysicsScene are added to ``builder`` BEFORE replicating
+        # per-world prototypes (Newton 1.9 global-before-replicate builder ordering).
+        raw_ignore_paths = manager_cls._inject_terrain_heightfields(stage, builder, root_paths=import_paths)
+        raw_ignore_paths.extend((*exclude_paths, *(entry.root_path for entry in entries)))
     else:
-        ignore_paths = [*exclude_paths, *(entry.root_path for entry in entries)]
+        raw_ignore_paths = [*exclude_paths, *(entry.root_path for entry in entries)]
+    ignore_paths = list(normalize_ignore_paths(raw_ignore_paths))
 
     stage_info = None
     if simulation:

@@ -162,6 +162,8 @@ class NewtonViewerViser(ViewerViser):
             )
         self._metadata = metadata or {}
         self._isaaclab_plane_grid_cache: dict[str, tuple] = {}
+        self._isaaclab_static_instance_cache: dict[str, tuple] = {}
+        self._isaaclab_static_dirty: bool = True
         self._per_plot_folders: dict[str, Any] = {}
         self._live_plots_folder: Any = None
 
@@ -170,11 +172,28 @@ class NewtonViewerViser(ViewerViser):
         """Return the public share URL created by Viser, if any."""
         return self._share_url
 
-    def clear_model(self) -> None:
-        """Clear cached state and remove per-plot GUI folders with the viewer model."""
+    def _clear_isaaclab_static_caches(self) -> None:
+        """Clear Isaac Lab's static shape/plane skip caches."""
         cache = getattr(self, "_isaaclab_plane_grid_cache", None)
         if cache is not None:
             cache.clear()
+        static_cache = getattr(self, "_isaaclab_static_instance_cache", None)
+        if static_cache is not None:
+            static_cache.clear()
+        self._isaaclab_static_dirty = True
+
+    def mark_static_shapes_dirty(self, layer_id: str | None = None) -> None:
+        """Invalidate cached stationary-shape uploads so the next frame refreshes them."""
+        self._clear_isaaclab_static_caches()
+        base_mark = getattr(super(), "mark_static_shapes_dirty", None)
+        if callable(base_mark):
+            base_mark(layer_id)
+        if layer_id is None or layer_id == getattr(self, "_active_layer_id", None):
+            self.model_changed = True
+
+    def clear_model(self) -> None:
+        """Clear cached state and remove per-plot GUI folders with the viewer model."""
+        self._clear_isaaclab_static_caches()
         super().clear_model()
         per_plot_folders = getattr(self, "_per_plot_folders", None)
         if per_plot_folders:
@@ -185,6 +204,43 @@ class NewtonViewerViser(ViewerViser):
         # Do NOT remove _live_plots_folder — it is a persistent structural element
         # created once in _setup_isaaclab_sidebar and should survive model reloads.
         # Only the per-term chart handles (in _per_plot_folders) are cleared above.
+
+    def set_model(self, model: newton.Model | None) -> None:
+        """Set the model and reset static shape skip caches."""
+        self._clear_isaaclab_static_caches()
+        super().set_model(model)
+
+    def set_visible_worlds(self, worlds) -> None:
+        """Update visible worlds and invalidate static shape caches."""
+        self._clear_isaaclab_static_caches()
+        super().set_visible_worlds(worlds)
+
+    def set_world_offsets(self, spacing) -> None:
+        """Update world offsets and invalidate static shape caches."""
+        self._clear_isaaclab_static_caches()
+        super().set_world_offsets(spacing)
+
+    def set_layer_transform(self, layer_id: str, xform) -> None:
+        """Update per-layer rendering transform and invalidate static shape caches."""
+        self._clear_isaaclab_static_caches()
+        super().set_layer_transform(layer_id, xform)
+
+    def notify_model_changed(self, flags) -> None:
+        """Handle model-change notifications and invalidate static shape caches when shapes change."""
+        shape_props = getattr(newton.ModelFlags, "SHAPE_PROPERTIES", 0)
+        shape_types = getattr(newton.ModelFlags, "SHAPE_TYPE_AND_SOURCE", 0)
+        if flags & (shape_props | shape_types):
+            self._clear_isaaclab_static_caches()
+        super().notify_model_changed(flags)
+
+    @staticmethod
+    def _coerce_numpy(array) -> np.ndarray | None:
+        """Convert Warp arrays or array-likes to NumPy without assuming a base helper method."""
+        if array is None:
+            return None
+        if hasattr(array, "numpy"):
+            return np.asarray(array.numpy())
+        return np.asarray(array)
 
     @staticmethod
     def _array_signature(array) -> tuple[tuple[int, ...], bytes] | None:
@@ -209,24 +265,95 @@ class NewtonViewerViser(ViewerViser):
                 cache.pop(name, None)
             return super()._log_plane_instances(name, plane_info, xforms, scales, hidden=hidden)
 
-        xforms_np = self._to_numpy(xforms)
+        xforms_np = self._coerce_numpy(xforms)
         if xforms_np is None or len(xforms_np) == 0:
             if cache is not None:
                 cache.pop(name, None)
             return super()._log_plane_instances(name, plane_info, xforms, scales, hidden=hidden)
 
-        scales_np = self._to_numpy(scales) if scales is not None else None
+        scales_np = self._coerce_numpy(scales) if scales is not None else None
         signature = (
             float(plane_info["width"]),
             float(plane_info["length"]),
             self._array_signature(xforms_np),
             self._array_signature(scales_np),
         )
-        if cache is not None and cache.get(name) == signature and name in self._plane_handles:
+        if (
+            cache is not None
+            and not getattr(self, "model_changed", False)
+            and not getattr(self, "_isaaclab_static_dirty", False)
+            and cache.get(name) == signature
+            and name in self._plane_handles
+        ):
             return None
         if cache is not None:
             cache[name] = signature
         return super()._log_plane_instances(name, plane_info, xforms, scales, hidden=hidden)
+
+    def log_instances(
+        self,
+        name: str,
+        mesh: str,
+        xforms,
+        scales,
+        colors,
+        materials,
+        hidden: bool = False,
+        opacities=None,
+    ):
+        """Skip redundant per-frame transform/mesh re-uploads for static model shape batches."""
+        qname = self._qualify(name)
+        qmesh = self._qualify(mesh)
+        shape_batch = self._shape_instance_batch(qname) if hasattr(self, "_shape_instance_batch") else None
+        cache = getattr(self, "_isaaclab_static_instance_cache", None)
+        is_static_mesh = (
+            cache is not None
+            and shape_batch is not None
+            and bool(getattr(shape_batch, "static", False))
+            and qmesh not in getattr(self, "_plane_meshes", {})
+        )
+        if is_static_mesh:
+            dirty = bool(getattr(self, "model_changed", False)) or bool(getattr(self, "_isaaclab_static_dirty", False))
+            handle = self._scene_handles.get(qname)
+            if hidden:
+                if (
+                    not dirty
+                    and cache.get(qname) == ("hidden",)
+                    and (handle is None or not getattr(handle, "visible", False))
+                ):
+                    return None
+                result = super().log_instances(
+                    name, mesh, xforms, scales, colors, materials, hidden=hidden, opacities=opacities
+                )
+                cache[qname] = ("hidden",)
+                return result
+            if (
+                xforms is not None
+                and not dirty
+                and colors is None
+                and materials is None
+                and handle is not None
+                and getattr(handle, "visible", False)
+            ):
+                opacities_sig = self._array_signature(self._coerce_numpy(opacities)) if opacities is not None else None
+                signature = ("visible", qmesh, len(xforms), opacities_sig)
+                if cache.get(qname) == signature:
+                    return None
+            result = super().log_instances(
+                name, mesh, xforms, scales, colors, materials, hidden=hidden, opacities=opacities
+            )
+            if xforms is not None:
+                opacities_sig = self._array_signature(self._coerce_numpy(opacities)) if opacities is not None else None
+                cache[qname] = ("visible", qmesh, len(xforms), opacities_sig)
+            return result
+        return super().log_instances(name, mesh, xforms, scales, colors, materials, hidden=hidden, opacities=opacities)
+
+    def log_state(self, state: newton.State) -> None:
+        """Log simulation state, clearing static skip caches when ``model_changed`` is raised."""
+        if getattr(self, "model_changed", False):
+            self._clear_isaaclab_static_caches()
+        super().log_state(state)
+        self._isaaclab_static_dirty = False
 
     def log_geo(
         self,
@@ -609,13 +736,22 @@ class ViserVisualizer(BaseVisualizer):
             else:
                 logger.debug("[ViserVisualizer] Marker rendering failed: %s", exc)
 
+    def invalidate_static_shapes(self) -> None:
+        """Force stationary shapes to re-upload transforms on the next visualizer step."""
+        if self._viewer is not None:
+            self._viewer.mark_static_shapes_dirty()
+
     def reset(self, soft: bool = False) -> None:
         """Rebind the viewer when a hard reset replaces the shared native model."""
-        if soft or not self._is_initialized or self._is_closed:
+        if not self._is_initialized or self._is_closed:
+            return
+        if soft:
+            self.invalidate_static_shapes()
             return
         sim = SimulationContext.instance()
         backend = sim.get_or_create_backend(self.newton_cfg)
         if backend is self.backend:
+            self.invalidate_static_shapes()
             return
         self.backend = backend
         self._transform_mapping = self._scene_data_provider.create_mapping(list(backend.model.body_label))

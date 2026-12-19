@@ -45,8 +45,12 @@ class FeatherstoneSolverCfg(NewtonSolverCfg):
     update_mass_matrix_interval: int = 1
     """Frequency (in simulation steps) at which to update the mass matrix."""
 
-    friction_smoothing: float = 1.0
-    """Friction smoothing parameter."""
+    friction_smoothing: float | None = None
+    """Deprecated, ignored compatibility parameter removed in Newton 1.9.
+
+    Retained for backward-compatible config parsing only; not forwarded to
+    :class:`newton.solvers.SolverFeatherstone`.
+    """
 
     use_tile_gemm: bool = False
     """Whether to use tile-based GEMM for the mass matrix."""

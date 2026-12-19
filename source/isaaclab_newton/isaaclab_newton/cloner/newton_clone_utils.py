@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -25,6 +28,94 @@ from isaaclab_newton.sim.spawners.materials import (
     NewtonDeformableBodyMaterialCfg,
     NewtonSurfaceDeformableBodyMaterialCfg,
 )
+
+logger = logging.getLogger(__name__)
+
+# Valid literal OpenUSD prim paths contain only ASCII letters, digits, underscores, and '/'.
+# Any other character (e.g. '.', '*', '^', '$', '(', '[', '|') marks a caller-authored regex.
+_LITERAL_USD_PATH_RE = re.compile(r"^/[A-Za-z0-9_/]*$")
+
+
+def _prim_path_to_ignore_regex(path: str) -> str:
+    """Anchor a literal USD prim path to exact-prim + subtree matching for ``add_usd(ignore_paths=...)``.
+
+    Newton's USD importer matches ``ignore_paths`` via ``re.match`` against the start of each
+    prim path. Passing an unanchored literal path such as ``"/World/box"`` would also ignore
+    sibling prims like ``"/World/box_2"`` and, under Newton 1.9's B17 semantics, could sever
+    an articulation and leave detached free rigid bodies. Already-authored regex patterns are
+    preserved unchanged.
+    """
+    if not isinstance(path, str) or not path:
+        return path
+    if not _LITERAL_USD_PATH_RE.fullmatch(path):
+        return path
+    normalized = path.rstrip("/") or "/"
+    if normalized == "/":
+        return r"^/.*"
+    # Include ``.*`` so Newton's USD importer recognizes the entry as a regex rather than
+    # passing it to ``UsdPhysics.LoadUsdPhysicsFromRange`` as a literal ``Sdf.Path``.
+    return f"^{re.escape(normalized)}(?:/.*|$)"
+
+
+def normalize_ignore_paths(ignore_paths: Sequence[str] | None) -> tuple[str, ...]:
+    """Normalize and deduplicate USD ``ignore_paths`` patterns for Newton 1.8 and 1.9."""
+    if not ignore_paths:
+        return ()
+    return tuple(dict.fromkeys(_prim_path_to_ignore_regex(path) for path in ignore_paths if path))
+
+
+def _warn_detached_articulation_ignore_paths(
+    stage: Usd.Stage,
+    source: str,
+    ignore_patterns: Sequence[str],
+) -> None:
+    """Warn if ``ignore_paths`` cuts an active USD joint, which spawns detached base joints on Newton 1.9 (B17)."""
+    if not ignore_patterns or stage is None or not hasattr(stage, "GetPrimAtPath"):
+        return
+    root_prim = stage.GetPrimAtPath(source)
+    if not root_prim or not root_prim.IsValid():
+        return
+    try:
+        compiled = tuple(re.compile(pattern) for pattern in ignore_patterns)
+    except re.error:
+        return
+
+    def _matches(path: str) -> bool:
+        return bool(path) and any(pattern.match(path) is not None for pattern in compiled)
+
+    for prim in Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies()):
+        if not prim.IsA(UsdPhysics.Joint):
+            continue
+        joint_path = str(prim.GetPath())
+        if _matches(joint_path):
+            continue
+        joint = UsdPhysics.Joint(prim)
+        if joint.GetJointEnabledAttr().Get() is False:
+            continue
+        body0_targets = joint.GetBody0Rel().GetTargets()
+        body1_targets = joint.GetBody1Rel().GetTargets()
+        body0 = str(body0_targets[0]) if body0_targets else ""
+        body1 = str(body1_targets[0]) if body1_targets else ""
+        body0_ignored = _matches(body0)
+        body1_ignored = _matches(body1)
+        if body0_ignored == body1_ignored:
+            continue
+        ignored_body, kept_body = (body0, body1) if body0_ignored else (body1, body0)
+        if not kept_body:
+            continue
+        kept_prim = stage.GetPrimAtPath(kept_body)
+        if not kept_prim or not kept_prim.IsValid():
+            continue
+        logger.warning(
+            "USD ignore_paths under %r excludes rigid body %r referenced by joint %r while keeping %r; "
+            "under Newton 1.9 ignore_paths semantics (B17) the joint is dropped and %r will receive an "
+            "independent base joint unless also excluded.",
+            source,
+            ignored_body,
+            joint_path,
+            kept_body,
+            kept_body,
+        )
 
 
 def add_deformable_from_usd(builder: ModelBuilder, stage: Usd.Stage, geometry: DeformableStageEntry) -> None:
@@ -157,6 +248,7 @@ def build_source_builders(
     """
     builders = {}
     sources = tuple(dict.fromkeys(sources))
+    normalized_ignore_paths = normalize_ignore_paths(ignore_paths)
     # Share exact geometry/settings only during this source-import operation.
     decomposition_cache = {} if not skip_mesh_approximation and len(sources) > 1 else None
     for source in sources:
@@ -168,6 +260,7 @@ def build_source_builders(
             )
         if decomposition_cache is not None:
             builder.mesh_decomposition_cache = decomposition_cache
+        _warn_detached_articulation_ignore_paths(stage, source, normalized_ignore_paths)
         try:
             import_result = builder.add_usd(
                 stage,
@@ -176,7 +269,7 @@ def build_source_builders(
                 hide_collision_shapes=True,
                 skip_mesh_approximation=skip_mesh_approximation,
                 schema_resolvers=schema_resolvers,
-                ignore_paths=ignore_paths or (),
+                ignore_paths=normalized_ignore_paths,
                 return_deformable_results=True,
             )
         finally:
@@ -323,19 +416,32 @@ def _rotate_builder_particles(
 ) -> None:
     """Apply particle and rest-frame rotations omitted by Newton's builder composition."""
     # Remove when the pinned Newton fixes newton-physics/newton#4115, including tet rest frames.
-    if source.particle_count == 0 or np.array_equal(xform[3:], (0.0, 0.0, 0.0, 1.0)):
+    if np.array_equal(xform[3:], (0.0, 0.0, 0.0, 1.0)):
         return
-    particle_slice = slice(particle_start, particle_start + source.particle_count)
-    builder.particle_q[particle_slice] = (
-        _quat_rotate(xform[3:], np.asarray(source.particle_q, dtype=np.float32)) + xform[:3]
-    ).tolist()
-    builder.particle_qd[particle_slice] = _quat_rotate(
-        xform[3:], np.asarray(source.particle_qd, dtype=np.float32)
-    ).tolist()
-    if source.tet_count:
-        # Dm^-1 rotates on the right: (R Dm)^-1 = Dm^-1 R^T.
-        poses = np.asarray(source.tet_poses, dtype=np.float32).reshape(-1, 3, 3)
-        builder.tet_poses[tet_start : tet_start + source.tet_count] = _quat_rotate(xform[3:], poses).tolist()
+    with contextlib.ExitStack() as stack:
+        for target in (builder, source):
+            raw_access = getattr(target, "_raw_array_access", None)
+            if callable(raw_access):
+                stack.enter_context(raw_access())
+        if source.particle_count == 0:
+            return
+        particle_slice = slice(particle_start, particle_start + source.particle_count)
+        rotated_q = _quat_rotate(xform[3:], np.asarray(source.particle_q, dtype=np.float32)) + xform[:3]
+        dst_q = builder.particle_q
+        dst_q[particle_slice] = rotated_q if isinstance(dst_q, np.ndarray) else rotated_q.tolist()
+        rotated_qd = _quat_rotate(xform[3:], np.asarray(source.particle_qd, dtype=np.float32))
+        dst_qd = builder.particle_qd
+        dst_qd[particle_slice] = rotated_qd if isinstance(dst_qd, np.ndarray) else rotated_qd.tolist()
+        if source.tet_count:
+            # Dm^-1 rotates on the right: (R Dm)^-1 = Dm^-1 R^T.
+            poses = np.asarray(source.tet_poses, dtype=np.float32).reshape(-1, 3, 3)
+            rotated_poses = _quat_rotate(xform[3:], poses)
+            tet_slice = slice(tet_start, tet_start + source.tet_count)
+            dst_poses = builder.tet_poses
+            if isinstance(dst_poses, np.ndarray):
+                dst_poses[tet_slice] = rotated_poses.reshape((source.tet_count, *dst_poses.shape[1:]))
+            else:
+                dst_poses[tet_slice] = rotated_poses.tolist()
 
 
 def _label_groups(builder: ModelBuilder) -> dict[str, list]:
@@ -401,6 +507,37 @@ def _add_asset_builder(
     _rotate_builder_particles(builder, asset, offsets["particle"], tet_start, xform)
 
 
+def _add_world_with_hooks(
+    builder: ModelBuilder,
+    prototype: ModelBuilder,
+    world: int,
+    xform: np.ndarray,
+    position: np.ndarray,
+    quaternion: np.ndarray,
+    env_id,
+    env_template: str,
+    components: list[tuple[str, str]],
+    per_world_builder_hooks: Sequence[Callable[[ModelBuilder, int, np.ndarray, np.ndarray], None]],
+) -> tuple[int, int]:
+    """Instantiate one prototype world and run per-world hooks with label rebasing."""
+    shape_offset = builder.shape_count
+    particle_base = builder.particle_count
+    tet_start = builder.tet_count
+    builder.begin_world()
+    builder.add_builder(prototype, xform=xform, label_prefix=env_template.format(env_id))
+    _rotate_builder_particles(builder, prototype, particle_base, tet_start, xform)
+    labels = _label_groups(builder)
+    label_starts = {name: len(values) for name, values in labels.items()}
+    for hook in per_world_builder_hooks:
+        hook(builder, world, position.copy(), quaternion.copy())
+    for name, values in labels.items():
+        for index in range(label_starts[name], len(values)):
+            for source, destination in components:
+                values[index] = clone_path.rebase(values[index], source, destination.format(env_id))
+    builder.end_world()
+    return shape_offset, particle_base
+
+
 def replicate_builder_mapping(
     builder: ModelBuilder,
     plan: ClonePlan,
@@ -430,6 +567,9 @@ def replicate_builder_mapping(
     templates, starts = clone_path.get_world_prototype_asset_templates(plan)
     world_builders = {}
     prototype_ids, first_world_ids = np.unique(layout, return_index=True)
+    # Newton 1.9 builder-order invariant: always merge shared global entities (prototype_id == -1)
+    # into ``builder`` BEFORE calling ``builder.replicate(...)`` for per-world prototypes so shared
+    # attributes and global-world indices remain stable before replication.
     for prototype_id, first_world in zip((-1, *prototype_ids), (-1, *first_world_ids), strict=True):
         start, end = starts[prototype_id + 1 : prototype_id + 3]
         reference_paths = [(sources[topology.world_prototypes[index]], templates[index]) for index in range(start, end)]
@@ -469,31 +609,31 @@ def replicate_builder_mapping(
 
     # Preserve destination order, batching each contiguous run of an identical world prototype.
     boundaries = np.r_[0, np.flatnonzero(np.diff(layout)) + 1, num_worlds]
+    raw_access = getattr(builder, "_raw_array_access", None)
     for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True):
         if start == stop:
             continue
         prototype, sites, components, asset_offsets = world_builders[layout[start]]
-        base_shape, base_particle, base_tet = builder.shape_count, builder.particle_count, builder.tet_count
+        with raw_access() if callable(raw_access) else contextlib.nullcontext():
+            base_shape, base_particle, base_tet = builder.shape_count, builder.particle_count, builder.tet_count
         shape_offsets = base_shape + np.arange(stop - start) * prototype.shape_count
         particle_bases = base_particle + np.arange(stop - start) * prototype.particle_count
         if per_world_builder_hooks:
             for world in range(start, stop):
-                shape_offsets[world - start] = builder.shape_count
-                particle_bases[world - start] = builder.particle_count
-                tet_start = builder.tet_count
-                builder.begin_world()
-                builder.add_builder(prototype, xform=xforms_np[world], label_prefix=env_template.format(env_ids[world]))
-                offset = particle_bases[world - start]
-                _rotate_builder_particles(builder, prototype, offset, tet_start, xforms_np[world])
-                labels = _label_groups(builder)
-                label_starts = {name: len(values) for name, values in labels.items()}
-                for hook in per_world_builder_hooks:
-                    hook(builder, world, positions[world].copy(), quaternions[world].copy())
-                for name, values in labels.items():
-                    for index in range(label_starts[name], len(values)):
-                        for source, destination in components:
-                            values[index] = clone_path.rebase(values[index], source, destination.format(env_ids[world]))
-                builder.end_world()
+                shape_offset, particle_base = _add_world_with_hooks(
+                    builder,
+                    prototype,
+                    world,
+                    xforms_np[world],
+                    positions[world],
+                    quaternions[world],
+                    env_ids[world],
+                    env_template,
+                    components,
+                    per_world_builder_hooks,
+                )
+                shape_offsets[world - start] = shape_offset
+                particle_bases[world - start] = particle_base
         else:
             prefixes = [env_template.format(env_ids[world]) for world in range(start, stop)]
             builder.replicate(prototype, int(stop - start), xforms=xforms_np[start:stop], label_prefixes=prefixes)
@@ -513,18 +653,29 @@ def replicate_builder_mapping(
                     offsets = int(shape_offsets[index]) + shape, int(particle_bases[index]) + particle
                     source_builder_added(source, target, *offsets)
     # Resolve remaining world-slot placeholders using each native element's owning world.
+    # Read ``builder.shape_world`` through ``_raw_array_access()`` when available so
+    # array-backed attributes created by ``ModelBuilder.replicate()`` are not materialized
+    # into Python lists on Newton 1.9.
     worlds_by_frequency = {
         attr.frequency: attr.values for attr in builder.custom_attributes.values() if attr.references == "world"
     }
-    for attr in builder.custom_attributes.values():
-        worlds = (
-            builder.shape_world
-            if attr.namespace == "isaaclab" and attr.name == "visual_material_path"
-            else worlds_by_frequency.get(attr.frequency)
-        )
-        if attr.dtype is str and worlds is not None:
+    with raw_access() if callable(raw_access) else contextlib.nullcontext():
+        for attr in builder.custom_attributes.values():
+            if attr.dtype is not str or not attr.values:
+                continue
+            worlds = (
+                builder.shape_world
+                if attr.namespace == "isaaclab" and attr.name == "visual_material_path"
+                else worlds_by_frequency.get(attr.frequency)
+            )
+            if worlds is None:
+                continue
             for index in attr.values if isinstance(attr.values, dict) else range(len(attr.values)):
                 value = attr.values[index]
-                if isinstance(value, str) and "{}" in value and worlds[index] is not None:
-                    attr.values[index] = value.format(env_ids[worlds[index]])
+                if isinstance(value, str) and "{}" in value:
+                    world_idx = worlds[index]
+                    if world_idx is not None:
+                        world_idx = int(world_idx)
+                        if 0 <= world_idx < len(env_ids):
+                            attr.values[index] = value.format(env_ids[world_idx])
     return local_site_map, world_xforms

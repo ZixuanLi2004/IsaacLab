@@ -112,6 +112,18 @@ class MPMSolverCfg(NewtonSolverCfg):
     collider_normal_from_sdf_gradient: bool = False
     """Whether collider normals are computed from SDF gradients rather than closest points."""
 
+    collider_winding_number: bool = False
+    """Whether to use generalized winding-number inside/outside queries for mesh colliders."""
+
+    collider_contact_shielding: bool = False
+    """Whether to enable interior contact shielding to suppress impulses behind thin mesh walls."""
+
+    collider_recovery_time: float | None = None
+    """Optional collider penetration recovery timescale [s] (``None`` uses the solver default)."""
+
+    enable_compliance: bool | None = None
+    """Optional per-collider/material compliance toggle (``None`` uses the solver default)."""
+
     collider_basis: str = "S2"
     """Collider basis function, such as ``"S2"`` or ``"Q1"``."""
 

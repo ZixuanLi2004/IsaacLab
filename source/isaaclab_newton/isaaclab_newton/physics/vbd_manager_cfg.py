@@ -55,10 +55,10 @@ class VBDSolverCfg(NewtonSolverCfg):
     """Rest-shape separation threshold for filtering contacts [m]."""
 
     rigid_compliant_alm: bool | None = None
-    """Whether to use compliant ALM for rigid joints and contacts; ``None`` preserves Newton's default."""
+    """Deprecated compatibility flag; ``None`` uses Newton's compliant-ALM default without warning."""
 
-    rigid_contact_k_start: float = 1.0e2
-    """Initial stiffness seed for rigid-body contacts [N/m]."""
+    rigid_contact_k_start: float | None = None
+    """Deprecated legacy AVBD stiffness seed [N/m] removed in Newton 1.9; ``None`` omits it."""
 
     rigid_body_contact_buffer_size: int = 64
     """Per-body body-body contact capacity when VBD integrates rigid bodies."""

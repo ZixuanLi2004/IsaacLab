@@ -442,6 +442,8 @@ class RigidObject(BaseRigidObject):
         env_ids = self._resolve_env_ids(env_ids)
         self.assert_shape_and_dtype(root_pose, (env_ids.shape[0],), wp.transformf, "root_pose")
         # Warp kernels can ingest torch tensors directly, so we don't need to convert to warp arrays here.
+        if not self.root_view.is_floating_base:
+            SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
         wp.launch(
             shared_kernels.set_root_link_pose_to_sim_index_kernel(env_ids),
             dim=env_ids.shape[0],
@@ -455,8 +457,8 @@ class RigidObject(BaseRigidObject):
             device=self.device,
         )
         # Nonfloating root bindings write model.joint_X_p, not state.joint_q.
-        if (solver := SimulationManager._solver) is not None and not self.root_view.is_floating_base:
-            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+        if SimulationManager._notify_solvers() and not self.root_view.is_floating_base:
+            SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
         # Let the data class handle the invalidation of pose-dependent properties.
         if not skip_forward:
             self.data._reset_pose(env_ids=env_ids)
@@ -492,6 +494,8 @@ class RigidObject(BaseRigidObject):
         if env_mask is None:
             env_mask = self._ALL_ENV_MASK
         self.assert_shape_and_dtype_mask(root_pose, (env_mask,), wp.transformf, "root_pose")
+        if not self.root_view.is_floating_base:
+            SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
 
         wp.launch(
             shared_kernels.set_root_link_pose_to_sim_mask,
@@ -505,8 +509,8 @@ class RigidObject(BaseRigidObject):
             ],
             device=self.device,
         )
-        if (solver := SimulationManager._solver) is not None and not self.root_view.is_floating_base:
-            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+        if SimulationManager._notify_solvers() and not self.root_view.is_floating_base:
+            SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
         # Let the data class handle the invalidation of pose-dependent properties.
         if not skip_forward:
             self.data._reset_pose(env_mask=env_mask)
@@ -543,6 +547,8 @@ class RigidObject(BaseRigidObject):
         # resolve all indices
         env_ids = self._resolve_env_ids(env_ids)
         self.assert_shape_and_dtype(root_pose, (env_ids.shape[0],), wp.transformf, "root_pose")
+        if not self.root_view.is_floating_base:
+            SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
         # Warp kernels can ingest torch tensors directly, so we don't need to convert to warp arrays here.
         # Note: we are doing a single launch for faster performance. Prior versions would call
         # write_root_link_pose_to_sim after this.
@@ -560,8 +566,8 @@ class RigidObject(BaseRigidObject):
             ],
             device=self.device,
         )
-        if (solver := SimulationManager._solver) is not None and not self.root_view.is_floating_base:
-            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+        if SimulationManager._notify_solvers() and not self.root_view.is_floating_base:
+            SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
         # Let the data class handle the invalidation of pose-dependent properties.
         # The com pose was just written, so it must not be invalidated.
         if not skip_forward:
@@ -599,6 +605,8 @@ class RigidObject(BaseRigidObject):
         if env_mask is None:
             env_mask = self._ALL_ENV_MASK
         self.assert_shape_and_dtype_mask(root_pose, (env_mask,), wp.transformf, "root_pose")
+        if not self.root_view.is_floating_base:
+            SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
         wp.launch(
             shared_kernels.set_root_com_pose_to_sim_mask,
             dim=root_pose.shape[0],
@@ -613,8 +621,8 @@ class RigidObject(BaseRigidObject):
             ],
             device=self.device,
         )
-        if (solver := SimulationManager._solver) is not None and not self.root_view.is_floating_base:
-            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+        if SimulationManager._notify_solvers() and not self.root_view.is_floating_base:
+            SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
         # Let the data class handle the invalidation of pose-dependent properties.
         # The com pose was just written, so it must not be invalidated.
         if not skip_forward:

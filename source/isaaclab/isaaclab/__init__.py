@@ -5,10 +5,13 @@
 
 """Package containing the core framework."""
 
+import glob
 import importlib.metadata
 import importlib.util
+import json
 import os
 import sys
+import warnings
 
 
 def _deprioritize_prebundle_paths():
@@ -65,75 +68,346 @@ def _deprioritize_prebundle_paths():
         os.environ["PYTHONPATH"] = os.pathsep.join(env_clean + env_demoted)
 
 
-def _expose_mujoco_usd_schemas():
-    """Put the MuJoCo USD schemas on OpenUSD's plugin search path.
+_USD_SCHEMA_SUBDIRS = ("", "plugins", "resources", "schemas", "usd")
+_BUNDLED_SCHEMA_PATH_MARKERS = (
+    "/omni.usd.schema.newton",
+    "/omni.usd.schema.mujoco",
+    "/isaacsim.pip.newton/pip_prebundle",
+)
 
-    ``mujoco-usd-converter`` ships them as a codeless schema plugin that it registers when the
-    package is imported. OpenUSD builds its schema registry once, on the first schema query, and
-    ignores plugins registered after that -- so MJCF conversion fails with "Cannot find a valid
-    schema for ``MjcSceneAPI``" whenever anything touched a schema first. Adding the plugin to the
-    search path lets OpenUSD find it while building the registry, so importing the converter late
-    no longer matters.
 
-    OpenUSD reads the search path while building the registry, so this only helps while the
-    registry is still unbuilt. A host that queries a schema before importing Isaac Lab has to put
-    the plugin directory on ``PXR_PLUGINPATH_NAME`` itself.
+def _norm_schema_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
 
-    Isaac Lab's Kit experiences must not also enable ``omni.usd.schema.mujoco``. The extension
-    bundles a second plugin with the same name and reports its duplicate registration as an error.
-    """
-    plugins = None
-    spec = importlib.util.find_spec("mujoco_usd_converter")
-    if spec is not None and spec.origin is not None:
-        plugins = os.path.join(os.path.dirname(spec.origin), "plugins")
 
-    # Source Isaac Sim exposes this prebundle only after Kit starts, which is too late for the
-    # schema registry. Its root is available earlier through the launcher environment.
-    if plugins is None or not os.path.isdir(plugins):
-        isaac_path = os.environ.get("ISAAC_PATH")
-        if isaac_path is None:
+def _is_bundled_schema_path(path: str) -> bool:
+    normalized = path.replace("\\", "/").lower()
+    return any(marker in normalized for marker in _BUNDLED_SCHEMA_PATH_MARKERS)
+
+
+def _spec_package_roots(package_name: str) -> list[str]:
+    """Return filesystem root directories for *package_name* without importing it."""
+    try:
+        spec = importlib.util.find_spec(package_name)
+    except (ImportError, ValueError):
+        return []
+    if spec is None:
+        return []
+    roots: list[str] = []
+    if spec.origin is not None:
+        roots.append(os.path.dirname(os.path.abspath(spec.origin)))
+    if spec.submodule_search_locations:
+        for loc in spec.submodule_search_locations:
+            if loc:
+                abs_loc = os.path.abspath(str(loc))
+                if abs_loc not in roots:
+                    roots.append(abs_loc)
+    return roots
+
+
+def _find_pluginfo_dir(root_dir: str, *, max_depth: int = 3) -> str | None:
+    """Locate the directory containing ``plugInfo.json`` under *root_dir*."""
+    if not root_dir or not os.path.isdir(root_dir):
+        return None
+    for subdir in _USD_SCHEMA_SUBDIRS:
+        candidate = os.path.join(root_dir, subdir) if subdir else root_dir
+        if os.path.isfile(os.path.join(candidate, "plugInfo.json")):
+            return os.path.abspath(candidate)
+
+    # Shallow depth-limited DFS fallback for versioned or nested schema layouts (e.g. newton-usd-schemas 0.9+
+    # or omni.usd.schema.mujoco 2.0+ extension trees).
+    root_abs = os.path.abspath(root_dir)
+    base_depth = root_abs.rstrip(os.sep).count(os.sep)
+    for current, dirnames, filenames in os.walk(root_abs):
+        depth = current.rstrip(os.sep).count(os.sep) - base_depth
+        if "plugInfo.json" in filenames:
+            return current
+        if depth >= max_depth:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith((".", "__pycache__")))
+    return None
+
+
+def _load_pluginfo_json(filepath: str) -> dict | None:
+    """Parse an OpenUSD ``plugInfo.json`` file (tolerating ``#`` comment lines)."""
+    try:
+        with open(filepath, encoding="utf-8") as handle:
+            raw_lines = handle.readlines()
+    except OSError:
+        return None
+    cleaned = "".join(line for line in raw_lines if not line.lstrip().startswith("#"))
+    try:
+        data = json.loads(cleaned)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _collect_pluginfo_plugin_names(pluginfo_dir: str) -> tuple[str, ...]:
+    """Collect declared OpenUSD plugin names from ``plugInfo.json`` and its ``Includes``."""
+    names: list[str] = []
+    seen_names: set[str] = set()
+    visited_files: set[str] = set()
+
+    def _visit(filepath: str) -> None:
+        norm_file = _norm_schema_path(filepath)
+        if norm_file in visited_files or not os.path.isfile(filepath):
             return
-        plugins = os.path.join(
-            isaac_path,
+        visited_files.add(norm_file)
+        data = _load_pluginfo_json(filepath)
+        if not data:
+            return
+        plugins = data.get("Plugins")
+        if isinstance(plugins, list):
+            for entry in plugins:
+                if isinstance(entry, dict):
+                    name = entry.get("Name")
+                    if isinstance(name, str) and name and name not in seen_names:
+                        seen_names.add(name)
+                        names.append(name)
+        includes = data.get("Includes")
+        if isinstance(includes, list):
+            base_dir = os.path.dirname(filepath)
+            for pattern in includes:
+                if not isinstance(pattern, str) or not pattern:
+                    continue
+                matched = sorted(glob.glob(os.path.join(base_dir, pattern)))
+                for match in matched:
+                    if os.path.isdir(match):
+                        nested = os.path.join(match, "plugInfo.json")
+                        if os.path.isfile(nested):
+                            _visit(nested)
+                    elif os.path.isfile(match):
+                        _visit(match)
+
+    _visit(os.path.join(pluginfo_dir, "plugInfo.json"))
+    return tuple(names)
+
+
+def _isaac_sim_roots() -> list[str]:
+    """Return candidate Isaac Sim root directories without importing ``isaacsim``."""
+    roots: list[str] = []
+    seen: set[str] = set()
+    isaac_path = os.environ.get("ISAAC_PATH")
+    if isaac_path and os.path.isdir(isaac_path):
+        norm = _norm_schema_path(isaac_path)
+        seen.add(norm)
+        roots.append(os.path.abspath(isaac_path))
+    for pkg_root in _spec_package_roots("isaacsim"):
+        if os.path.isdir(pkg_root):
+            norm = _norm_schema_path(pkg_root)
+            if norm not in seen:
+                seen.add(norm)
+                roots.append(pkg_root)
+    return roots
+
+
+def _find_isaac_sim_ext_pluginfo_dir(ext_name: str) -> str | None:
+    """Find ``plugInfo.json`` inside an Isaac Sim extension (versioned or unversioned)."""
+    prefix = f"{ext_name}-"
+    for root in _isaac_sim_roots():
+        for ext_container in ("exts", "extscache", "extsPhysics"):
+            container_dir = os.path.join(root, ext_container)
+            if not os.path.isdir(container_dir):
+                continue
+            candidates: list[str] = []
+            exact = os.path.join(container_dir, ext_name)
+            if os.path.isdir(exact):
+                candidates.append(exact)
+            try:
+                versioned = sorted(
+                    (
+                        os.path.join(container_dir, entry)
+                        for entry in os.listdir(container_dir)
+                        if entry.startswith(prefix) and os.path.isdir(os.path.join(container_dir, entry))
+                    ),
+                    reverse=True,
+                )
+            except OSError:
+                versioned = []
+            candidates.extend(versioned)
+            for candidate in candidates:
+                found = _find_pluginfo_dir(candidate)
+                if found is not None:
+                    return found
+    return None
+
+
+def _register_plugins_in_loaded_pxr(plugin_dir: str, plugin_names: tuple[str, ...]) -> bool:
+    """Register *plugin_dir* with ``pxr.Plug.Registry`` when ``pxr`` is already imported.
+
+    Never imports ``pxr`` when it is not already in ``sys.modules``. Skips registration
+    when every plugin declared by *plugin_dir* is already registered (e.g. loaded by Kit's
+    ``omni.usd.schema.mujoco`` 2.0 extension), preventing duplicate-plugin errors, and warns
+    if registration fails so missing schemas never disappear silently.
+    """
+    if "pxr" not in sys.modules:
+        return True
+    try:
+        from pxr import Plug
+    except Exception as exc:
+        warnings.warn(
+            f"pxr is already loaded in sys.modules, but pxr.Plug could not be imported while "
+            f"registering USD schema plugin directory '{plugin_dir}': {exc}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return False
+
+    registry = Plug.Registry()
+    if plugin_names:
+        missing = [name for name in plugin_names if registry.GetPluginWithName(name) is None]
+        if not missing:
+            return True
+    else:
+        missing = []
+
+    try:
+        registry.RegisterPlugins([plugin_dir])
+    except Exception as exc:
+        warnings.warn(
+            f"Failed to register OpenUSD schema plugin directory '{plugin_dir}' "
+            f"(plugins={plugin_names or ('<unknown>',)}): {exc}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return False
+
+    if plugin_names:
+        still_missing = [name for name in plugin_names if registry.GetPluginWithName(name) is None]
+        if still_missing:
+            warnings.warn(
+                f"OpenUSD schema plugins {still_missing} from '{plugin_dir}' remain unregistered after "
+                "Plug.Registry().RegisterPlugins(). Ensure `import isaaclab` runs before OpenUSD builds "
+                "its schema registry or add the plugin directory to PXR_PLUGINPATH_NAME before launch.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            return False
+    return True
+
+
+def _expose_usd_schema_dir(plugin_dir: str, *, prepend: bool = False, is_bundled: bool = False) -> bool:
+    """Expose *plugin_dir* on ``PXR_PLUGINPATH_NAME`` and register it if ``pxr`` is already loaded."""
+    if not plugin_dir or not os.path.isfile(os.path.join(plugin_dir, "plugInfo.json")):
+        return False
+    plugin_dir = os.path.abspath(plugin_dir)
+    norm_target = _norm_schema_path(plugin_dir)
+    plugin_names = _collect_pluginfo_plugin_names(plugin_dir)
+    plugin_name_set = set(plugin_names)
+
+    raw_entries = [entry for entry in os.environ.get("PXR_PLUGINPATH_NAME", "").split(os.pathsep) if entry]
+    deduped_entries: list[str] = []
+    seen_norm: set[str] = set()
+    superseded_by: str | None = None
+    target_already_present = False
+
+    for entry in raw_entries:
+        norm_entry = _norm_schema_path(entry)
+        if norm_entry in seen_norm:
+            continue
+        if norm_entry == norm_target:
+            target_already_present = True
+            seen_norm.add(norm_entry)
+            if not prepend:
+                deduped_entries.append(entry)
+            continue
+
+        if plugin_name_set and os.path.isfile(os.path.join(entry, "plugInfo.json")):
+            existing_names = set(_collect_pluginfo_plugin_names(entry))
+            if existing_names & plugin_name_set:
+                if not is_bundled and _is_bundled_schema_path(entry):
+                    # Pip-installed schema supersedes Isaac Sim's bundled copy; drop the shadowed
+                    # entry so OpenUSD does not hit a duplicate plugin registration error.
+                    continue
+                if plugin_name_set.issubset(existing_names) and superseded_by is None:
+                    superseded_by = entry
+
+        seen_norm.add(norm_entry)
+        deduped_entries.append(entry)
+
+    active_dir = superseded_by if superseded_by is not None else plugin_dir
+    if superseded_by is None:
+        if prepend:
+            deduped_entries.insert(0, plugin_dir)
+        elif not target_already_present:
+            deduped_entries.append(plugin_dir)
+
+    os.environ["PXR_PLUGINPATH_NAME"] = os.pathsep.join(deduped_entries)
+    return _register_plugins_in_loaded_pxr(active_dir, plugin_names)
+
+
+def _expose_mujoco_usd_schemas() -> bool:
+    """Put the MuJoCo USD schemas on OpenUSD's plugin search path (and register if ``pxr`` is loaded).
+
+    Supports both ``mujoco-usd-converter`` (pip package and Isaac Sim prebundle) and
+    ``omni.usd.schema.mujoco`` (1.x and 2.0+) across Kit-less and Kit-present import orders.
+    Deduplicates overlapping ``mjcPhysics`` plugin paths and avoids re-registering when Kit has
+    already loaded ``omni.usd.schema.mujoco``.
+    """
+    for pkg_root in _spec_package_roots("mujoco_usd_converter"):
+        plugins = _find_pluginfo_dir(pkg_root)
+        if plugins is not None:
+            return _expose_usd_schema_dir(plugins, prepend=False, is_bundled=False)
+
+    # Source / pip Isaac Sim exposes the converter prebundle or omni.usd.schema.mujoco (1.x / 2.0+).
+    for root in _isaac_sim_roots():
+        prebundle = os.path.join(
+            root,
             "exts",
             "isaacsim.pip.newton",
             "pip_prebundle",
             "mujoco_usd_converter",
-            "plugins",
         )
-    if not os.path.isdir(plugins):
-        return
-    search_path = os.environ.get("PXR_PLUGINPATH_NAME", "")
-    if plugins not in search_path.split(os.pathsep):
-        os.environ["PXR_PLUGINPATH_NAME"] = os.pathsep.join(filter(None, (search_path, plugins)))
+        plugins = _find_pluginfo_dir(prebundle)
+        if plugins is not None:
+            return _expose_usd_schema_dir(plugins, prepend=False, is_bundled=True)
+
+    ext_plugins = _find_isaac_sim_ext_pluginfo_dir("omni.usd.schema.mujoco")
+    if ext_plugins is not None:
+        return _expose_usd_schema_dir(ext_plugins, prepend=False, is_bundled=True)
+
+    return False
 
 
-def _expose_newton_usd_schemas():
-    """Put Newton's codeless USD schemas on OpenUSD's plugin search path.
+def _expose_newton_usd_schemas() -> bool:
+    """Put Newton's codeless USD schemas on OpenUSD's plugin search path (and register if ``pxr`` is loaded).
 
-    OpenUSD discovers codeless plugins from this path when it builds the schema
-    registry. Expose the installed plugin during core initialization so kitless
-    processes find it without importing ``newton_usd_schemas``, which eagerly
-    imports ``pxr``. Core is the only lifecycle point guaranteed to precede both
-    direct OpenUSD use and the Kit launcher.
+    Supports ``newton-usd-schemas`` 0.6 and 0.9+ (root, nested ``plugins/`` / ``resources/`` /
+    ``schemas/`` / ``usd/``, and namespace package layouts) without eagerly importing
+    ``newton_usd_schemas`` or ``pxr``. Falls back to Isaac Sim's bundled
+    ``omni.usd.schema.newton`` when the pip package is absent.
     """
     # TODO: Replace this wheel-layout probe with the host-safe discovery from
     # https://github.com/newton-physics/newton-usd-schemas/issues/90.
-    spec = importlib.util.find_spec("newton_usd_schemas")
-    if spec is None or spec.origin is None:
-        return
-    plugins = os.path.dirname(spec.origin)
-    if not os.path.isfile(os.path.join(plugins, "plugInfo.json")):
-        return
-    search_path = os.environ.get("PXR_PLUGINPATH_NAME", "")
-    if plugins not in search_path.split(os.pathsep):
-        # Prefer the project requirement over older copies bundled by Isaac Sim.
-        os.environ["PXR_PLUGINPATH_NAME"] = os.pathsep.join(filter(None, (plugins, search_path)))
+    for pkg_root in _spec_package_roots("newton_usd_schemas"):
+        plugins = _find_pluginfo_dir(pkg_root)
+        if plugins is not None:
+            # Prefer the project requirement over older copies bundled by Isaac Sim.
+            return _expose_usd_schema_dir(plugins, prepend=True, is_bundled=False)
+
+    ext_plugins = _find_isaac_sim_ext_pluginfo_dir("omni.usd.schema.newton")
+    if ext_plugins is not None:
+        return _expose_usd_schema_dir(ext_plugins, prepend=False, is_bundled=True)
+
+    return False
+
+
+def ensure_usd_schemas_registered() -> dict[str, bool]:
+    """Ensure both MuJoCo and Newton USD schema plugins are exposed and registered.
+
+    Safe to call in both Kit-less (before ``pxr`` is imported) and Kit-present (after
+    ``AppLauncher`` / ``SimulationApp`` loads ``pxr``) processes.
+    """
+    return {
+        "mujoco": _expose_mujoco_usd_schemas(),
+        "newton": _expose_newton_usd_schemas(),
+    }
 
 
 _deprioritize_prebundle_paths()
-_expose_mujoco_usd_schemas()
-_expose_newton_usd_schemas()
+ensure_usd_schemas_registered()
 
 
 try:

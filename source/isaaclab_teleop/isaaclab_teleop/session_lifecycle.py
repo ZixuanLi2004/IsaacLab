@@ -8,11 +8,16 @@
 from __future__ import annotations
 
 import collections
+import importlib
+import importlib.util
+import inspect
 import json
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
@@ -164,9 +169,123 @@ def _to_numpy_4x4(mat: np.ndarray | torch.Tensor | SupportsDLPack) -> np.ndarray
     return np.asarray(mat, dtype=np.float32)
 
 
+_CAPTURE_PACKAGE_CANDIDATES: tuple[str, ...] = ("isaaccapture", "isaacteleop")
+_KIT_XR_BRIDGE_CANDIDATES: tuple[str, ...] = (
+    "isaacsim.kit.xr.capture.bridge",
+    "isaacsim.kit.xr.teleop.bridge",
+)
+
+
+def resolve_capture_package_name() -> str:
+    """Resolve the active Isaac Capture runtime package (``isaaccapture`` with ``isaacteleop`` fallback).
+
+    Prefers any candidate already loaded in ``sys.modules`` (``isaaccapture`` before ``isaacteleop``),
+    then probes installed packages via :func:`importlib.util.find_spec`.
+    """
+    for pkg in _CAPTURE_PACKAGE_CANDIDATES:
+        if pkg in sys.modules and sys.modules[pkg] is None:
+            continue
+        prefix = f"{pkg}."
+        if any((name == pkg or name.startswith(prefix)) and mod is not None for name, mod in sys.modules.items()):
+            return pkg
+
+    for pkg in _CAPTURE_PACKAGE_CANDIDATES:
+        if pkg in sys.modules and sys.modules[pkg] is None:
+            continue
+        try:
+            if importlib.util.find_spec(pkg) is not None:
+                return pkg
+        except (ImportError, ValueError):
+            continue
+
+    return _CAPTURE_PACKAGE_CANDIDATES[0]
+
+
+def _import_capture_submodule(*submodules: str) -> ModuleType:
+    """Import a submodule from ``isaaccapture`` (Isaac Sim 6.3+) with fallback to ``isaacteleop`` (6.2)."""
+    preferred = resolve_capture_package_name()
+    root_order = (preferred, *(pkg for pkg in _CAPTURE_PACKAGE_CANDIDATES if pkg != preferred))
+    last_exc: ModuleNotFoundError | None = None
+
+    for pkg in root_order:
+        for sub in submodules:
+            full_name = f"{pkg}.{sub}" if sub else pkg
+            try:
+                return importlib.import_module(full_name)
+            except ModuleNotFoundError as exc:
+                missing_name = exc.name
+                if (
+                    missing_name is not None
+                    and full_name != missing_name
+                    and not full_name.startswith(f"{missing_name}.")
+                ):
+                    raise
+                last_exc = exc
+
+    joined = ", ".join(submodules)
+    raise ModuleNotFoundError(
+        f"Neither 'isaaccapture' nor 'isaacteleop' provides submodule ({joined})."
+    ) from last_exc
+
+
+def _get_capture_attr(module: Any, *names: str) -> Any:
+    """Resolve a symbol from *module*, checking explicit attributes before fallback aliases.
+
+    Inspects ``vars(module)`` first so renamed 6.3 symbols (e.g. ``CaptureSession``) and explicit
+    test stubs win cleanly even on mock modules.
+    """
+    module_dict = getattr(module, "__dict__", None)
+    if isinstance(module_dict, dict):
+        for name in names:
+            if name in module_dict:
+                return module_dict[name]
+    for name in names:
+        try:
+            return getattr(module, name)
+        except AttributeError:
+            continue
+    raise AttributeError(f"Module {getattr(module, '__name__', repr(module))} has none of {names!r}")
+
+
+def _build_session_config(config_cls: Any, *, control_pipeline: Any, **kwargs: Any) -> Any:
+    """Construct ``TeleopSessionConfig`` / ``CaptureSessionConfig`` across 6.2 and 6.3 field names."""
+    control_key = "teleop_control_pipeline"
+    try:
+        params = inspect.signature(config_cls).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "teleop_control_pipeline" not in params:
+        for candidate in ("capture_control_pipeline", "control_pipeline"):
+            if candidate in params:
+                control_key = candidate
+                break
+    kwargs[control_key] = control_pipeline
+    return config_cls(**kwargs)
+
+
+def _import_kit_xr_bridge() -> tuple[ModuleType | None, str | None]:
+    """Import Kit's XR capture/teleop bridge extension (6.3 capture name with 6.2 teleop fallback)."""
+    for candidate in _KIT_XR_BRIDGE_CANDIDATES:
+        loaded = sys.modules.get(candidate)
+        if loaded is not None:
+            return loaded, candidate
+    for candidate in _KIT_XR_BRIDGE_CANDIDATES:
+        if candidate in sys.modules and sys.modules[candidate] is None:
+            continue
+        try:
+            return importlib.import_module(candidate), candidate
+        except (ImportError, ModuleNotFoundError) as exc:
+            missing_name = getattr(exc, "name", None)
+            if missing_name is not None and candidate != missing_name and not candidate.startswith(f"{missing_name}."):
+                raise
+            continue
+    return None, None
+
+
 def _execution_events_to_control(ee: ExecutionEvents) -> ControlEvents:
     """Map TeleopCore :class:`ExecutionEvents` to the script-facing :class:`ControlEvents`."""
-    from isaacteleop.retargeting_engine.interface.execution_events import ExecutionState
+    exec_events_mod = _import_capture_submodule("retargeting_engine.interface.execution_events")
+    ExecutionState = _get_capture_attr(exec_events_mod, "ExecutionState")
 
     if ee.execution_state == ExecutionState.RUNNING:
         is_active: bool | None = True
@@ -344,10 +463,9 @@ class TeleopSessionLifecycle:
         # in standalone mode would pull in the Kit XR rendering extensions we are
         # trying to avoid.
         if not self._is_replay and self._use_kit_xr_bridge:
-            try:
-                # Importing bridge also performs polyfill of missing omni.kit.xr.system.openxr functions.
-                import isaacsim.kit.xr.teleop.bridge as bridge
-
+            # Importing bridge also performs polyfill of missing omni.kit.xr.system.openxr functions.
+            bridge, bridge_name = _import_kit_xr_bridge()
+            if bridge is not None:
                 subscribe_required_extensions = getattr(bridge, "subscribe_required_extensions", None)
                 if callable(subscribe_required_extensions):
                     self._required_extensions_subscription = subscribe_required_extensions(
@@ -355,12 +473,13 @@ class TeleopSessionLifecycle:
                     )
                 else:
                     logger.info(
-                        "isaacsim.kit.xr.teleop.bridge.subscribe_required_extensions not available; "
+                        f"{bridge_name}.subscribe_required_extensions not available; "
                         "skipping required extensions subscription"
                     )
-            except (ImportError, ModuleNotFoundError):
+            else:
                 logger.info(
-                    "isaacsim.kit.xr.teleop.bridge not available; Isaac Capture will create its own OpenXR session"
+                    "isaacsim.kit.xr.capture.bridge / isaacsim.kit.xr.teleop.bridge not available; "
+                    "Isaac Capture will create its own OpenXR session"
                 )
 
             try:
@@ -589,7 +708,8 @@ class TeleopSessionLifecycle:
         # Open the retargeting tuning UI and keep it alive until stop()
         retargeters = self._cfg.retargeters_to_tune() if self._cfg.retargeters_to_tune else []
         if retargeters:
-            from isaacteleop.retargeting_engine_ui import MultiRetargeterTuningUIImGui
+            ui_mod = _import_capture_submodule("retargeting_engine_ui")
+            MultiRetargeterTuningUIImGui = _get_capture_attr(ui_mod, "MultiRetargeterTuningUIImGui")
 
             print("Opening Retargeting UI...")
             self._retargeting_ui_ctx = MultiRetargeterTuningUIImGui(retargeters, title="Hand Retargeting Tuning")
@@ -668,8 +788,10 @@ class TeleopSessionLifecycle:
         Returns:
             An ``OutputCombiner`` ready for ``TeleopSessionConfig``.
         """
-        from isaacteleop.retargeting_engine.deviceio_source_nodes import ControllersSource
-        from isaacteleop.retargeting_engine.interface import OutputCombiner
+        source_nodes_mod = _import_capture_submodule("retargeting_engine.deviceio_source_nodes")
+        interface_mod = _import_capture_submodule("retargeting_engine.interface")
+        ControllersSource = _get_capture_attr(source_nodes_mod, "ControllersSource")
+        OutputCombiner = _get_capture_attr(interface_mod, "OutputCombiner")
 
         # Stored on self so start() can reuse this ControllersSource's tracker for
         # the haptic sink, avoiding a second controller action-set attachment.
@@ -699,7 +821,8 @@ class TeleopSessionLifecycle:
             pipeline_outputs: Mutable mapping of output name to
                 ``OutputSelector`` being assembled for the ``OutputCombiner``.
         """
-        from isaacteleop.retargeting_engine.deviceio_source_nodes import HandsSource
+        source_nodes_mod = _import_capture_submodule("retargeting_engine.deviceio_source_nodes")
+        HandsSource = _get_capture_attr(source_nodes_mod, "HandsSource")
 
         # HandsSource owns its HandTracker; the tracker API has no reverse
         # source-node lookup, so use the graph's public leaf discovery API.
@@ -732,9 +855,19 @@ class TeleopSessionLifecycle:
         Returns:
             A ``(teleop_control_pipeline, message_processor)`` tuple.
         """
-        import isaacteleop.deviceio as deviceio
-        from isaacteleop.retargeting_engine.deviceio_source_nodes import MessageChannelSource
-        from isaacteleop.teleop_session_manager import DefaultTeleopStateManager
+        deviceio = _import_capture_submodule("deviceio")
+        source_nodes_mod = _import_capture_submodule("retargeting_engine.deviceio_source_nodes")
+        session_mgr_mod = _import_capture_submodule(
+            "teleop_session_manager",
+            "capture_session_manager",
+            "session_manager",
+        )
+        MessageChannelSource = _get_capture_attr(source_nodes_mod, "MessageChannelSource")
+        DefaultTeleopStateManager = _get_capture_attr(
+            session_mgr_mod,
+            "DefaultTeleopStateManager",
+            "DefaultCaptureStateManager",
+        )
 
         from .teleop_message_processor import TeleopMessageProcessor
 
@@ -792,8 +925,10 @@ class TeleopSessionLifecycle:
             The connected ``HapticSink`` node, ready to pass to
             ``TeleopSessionConfig(sinks=[...])``.
         """
-        from isaacteleop.retargeting_engine.interface import ValueInput
-        from isaacteleop.retargeting_engine.tensor_types import TactileVector
+        interface_mod = _import_capture_submodule("retargeting_engine.interface")
+        tensor_types_mod = _import_capture_submodule("retargeting_engine.tensor_types")
+        ValueInput = _get_capture_attr(interface_mod, "ValueInput")
+        TactileVector = _get_capture_attr(tensor_types_mod, "TactileVector")
 
         num_taxels = self._haptic_num_taxels
         force_inputs = {}
@@ -872,7 +1007,9 @@ class TeleopSessionLifecycle:
             )
             return
 
-        from isaacteleop.schema import MessageChannelMessages, MessageChannelMessagesTrackedT
+        schema_mod = _import_capture_submodule("schema")
+        MessageChannelMessages = _get_capture_attr(schema_mod, "MessageChannelMessages")
+        MessageChannelMessagesTrackedT = _get_capture_attr(schema_mod, "MessageChannelMessagesTrackedT")
 
         # One message per batch: the source drains whole batches, and keeping
         # them separate means a partial send can be resumed message-by-message.
@@ -928,7 +1065,14 @@ class TeleopSessionLifecycle:
         Returns:
             A list of required extensions.
         """
-        from isaacteleop.teleop_session_manager.helpers import get_required_oxr_extensions_from_pipeline
+        helpers_mod = _import_capture_submodule(
+            "teleop_session_manager.helpers",
+            "capture_session_manager.helpers",
+            "session_manager.helpers",
+        )
+        get_required_oxr_extensions_from_pipeline = _get_capture_attr(
+            helpers_mod, "get_required_oxr_extensions_from_pipeline"
+        )
 
         required_extensions: list[str] = []
         if self._pipeline is not None:
@@ -946,7 +1090,7 @@ class TeleopSessionLifecycle:
         # pipeline's own required extensions (hand tracking, action context, ...).
         if self._haptic_tracker is not None:
             try:
-                import isaacteleop.deviceio as deviceio
+                deviceio = _import_capture_submodule("deviceio")
 
                 required_extensions.extend(deviceio.DeviceIOSession.get_required_extensions([self._haptic_tracker]))
             except Exception:
@@ -1000,7 +1144,13 @@ class TeleopSessionLifecycle:
         if self._cfg.retargeting_execution is not None:
             return self._cfg.retargeting_execution
 
-        from isaacteleop.teleop_session_manager import DeadlinePacingConfig, RetargetingExecutionConfig
+        session_mgr_mod = _import_capture_submodule(
+            "teleop_session_manager",
+            "capture_session_manager",
+            "session_manager",
+        )
+        DeadlinePacingConfig = _get_capture_attr(session_mgr_mod, "DeadlinePacingConfig")
+        RetargetingExecutionConfig = _get_capture_attr(session_mgr_mod, "RetargetingExecutionConfig")
 
         return RetargetingExecutionConfig(mode="pipelined", pacing=DeadlinePacingConfig(safety_margin_s=0.025))
 
@@ -1033,12 +1183,19 @@ class TeleopSessionLifecycle:
         if self._is_replay:
             return self._start_replay_session()
 
-        from isaacteleop.teleop_session_manager import TeleopSession, TeleopSessionConfig
+        session_mgr_mod = _import_capture_submodule(
+            "teleop_session_manager",
+            "capture_session_manager",
+            "session_manager",
+        )
+        TeleopSession = _get_capture_attr(session_mgr_mod, "TeleopSession", "CaptureSession")
+        TeleopSessionConfig = _get_capture_attr(session_mgr_mod, "TeleopSessionConfig", "CaptureSessionConfig")
 
         if self._use_kit_xr_bridge:
             self._ensure_xr_ar_profile_enabled()
 
-            from isaacteleop.oxr import OpenXRSessionHandles
+            oxr_mod = _import_capture_submodule("oxr")
+            OpenXRSessionHandles = _get_capture_attr(oxr_mod, "OpenXRSessionHandles")
 
             oxr_handles = self._acquire_kit_oxr_handles(OpenXRSessionHandles)
 
@@ -1066,18 +1223,20 @@ class TeleopSessionLifecycle:
 
         mcap_config = None
         if self._mcap_record_path is not None:
-            from isaacteleop.deviceio_session import McapRecordingConfig
+            deviceio_session_mod = _import_capture_submodule("deviceio_session")
+            McapRecordingConfig = _get_capture_attr(deviceio_session_mod, "McapRecordingConfig")
 
             mcap_config = McapRecordingConfig(self._mcap_record_path)
 
         # Pipeline is built by start() before any _try_start_session call.
         assert self._pipeline is not None, "pipeline must be built before starting the session"
 
-        session_config = TeleopSessionConfig(
+        session_config = _build_session_config(
+            TeleopSessionConfig,
+            control_pipeline=self._teleop_control_pipeline,
             app_name=self._cfg.app_name,
             trackers=[],
             pipeline=self._pipeline,
-            teleop_control_pipeline=self._teleop_control_pipeline,
             plugins=self._cfg.plugins,
             oxr_handles=oxr_handles,
             retargeting_execution=self._resolved_retargeting_execution(),
@@ -1106,8 +1265,16 @@ class TeleopSessionLifecycle:
         Returns:
             Always ``True`` -- replay sessions start synchronously.
         """
-        from isaacteleop.deviceio_session import McapReplayConfig
-        from isaacteleop.teleop_session_manager import SessionMode, TeleopSession, TeleopSessionConfig
+        deviceio_session_mod = _import_capture_submodule("deviceio_session")
+        session_mgr_mod = _import_capture_submodule(
+            "teleop_session_manager",
+            "capture_session_manager",
+            "session_manager",
+        )
+        McapReplayConfig = _get_capture_attr(deviceio_session_mod, "McapReplayConfig")
+        SessionMode = _get_capture_attr(session_mgr_mod, "SessionMode")
+        TeleopSession = _get_capture_attr(session_mgr_mod, "TeleopSession", "CaptureSession")
+        TeleopSessionConfig = _get_capture_attr(session_mgr_mod, "TeleopSessionConfig", "CaptureSessionConfig")
 
         # Narrow Optional types for the type checker; both fields are
         # guaranteed non-None by start() / __init__ when this branch runs.
@@ -1123,11 +1290,12 @@ class TeleopSessionLifecycle:
             )
 
         mcap_config = McapReplayConfig(self._mcap_replay_path)
-        session_config = TeleopSessionConfig(
+        session_config = _build_session_config(
+            TeleopSessionConfig,
+            control_pipeline=self._teleop_control_pipeline,
             app_name=self._cfg.app_name,
             trackers=[],
             pipeline=self._pipeline,
-            teleop_control_pipeline=self._teleop_control_pipeline,
             plugins=self._cfg.plugins,
             retargeting_execution=self._resolved_retargeting_execution(),
             mode=SessionMode.REPLAY,
@@ -1204,7 +1372,9 @@ class TeleopSessionLifecycle:
         # the execution_events override as a fallback path.
         execution_events = None
         if self._pending_reset:
-            from isaacteleop.retargeting_engine.interface.execution_events import ExecutionEvents, ExecutionState
+            exec_events_mod = _import_capture_submodule("retargeting_engine.interface.execution_events")
+            ExecutionEvents = _get_capture_attr(exec_events_mod, "ExecutionEvents")
+            ExecutionState = _get_capture_attr(exec_events_mod, "ExecutionState")
 
             execution_events = ExecutionEvents(reset=True, execution_state=ExecutionState.RUNNING)
             self._pending_reset = False
@@ -1307,8 +1477,12 @@ class TeleopSessionLifecycle:
         if self._session is None or not self._session.has_external_inputs():
             return None
 
-        from isaacteleop.retargeting_engine.interface import TensorGroup, ValueInput
-        from isaacteleop.retargeting_engine.tensor_types import TactileVector, TransformMatrix
+        interface_mod = _import_capture_submodule("retargeting_engine.interface")
+        tensor_types_mod = _import_capture_submodule("retargeting_engine.tensor_types")
+        TensorGroup = _get_capture_attr(interface_mod, "TensorGroup")
+        ValueInput = _get_capture_attr(interface_mod, "ValueInput")
+        TactileVector = _get_capture_attr(tensor_types_mod, "TactileVector")
+        TransformMatrix = _get_capture_attr(tensor_types_mod, "TransformMatrix")
 
         haptic_leaf_to_endpoint = {
             self.HAPTIC_FORCE_LEFT_INPUT_NAME: "left",
@@ -1377,7 +1551,8 @@ class TeleopSessionLifecycle:
 
         from pathlib import Path
 
-        from isaacteleop.cloudxr import CloudXRLauncher as _CloudXRLauncher
+        cloudxr_mod = _import_capture_submodule("cloudxr")
+        _CloudXRLauncher = _get_capture_attr(cloudxr_mod, "CloudXRLauncher")
 
         self._pin_cloudxr_to_render_device()
 

@@ -7,8 +7,12 @@
 
 from __future__ import annotations
 
+import inspect
+import math
 import re
 import warnings
+from functools import lru_cache
+from numbers import Real
 from typing import TYPE_CHECKING
 
 import warp as wp
@@ -53,7 +57,82 @@ def _canonical_collider_velocity_mode(solver_cfg: MPMSolverCfg) -> str:
     return collider_velocity_mode
 
 
-def _make_solver_config(solver_cfg: MPMSolverCfg, scene_prim: Usd.Prim | None = None) -> SolverImplicitMPM.Config:
+_PHASE1B_MPM_CONFIG_DEFAULTS: tuple[tuple[str, object], ...] = (
+    ("collider_winding_number", False),
+    ("collider_contact_shielding", False),
+    ("collider_recovery_time", None),
+    ("enable_compliance", None),
+)
+
+
+@lru_cache(maxsize=1)
+def _native_supports_convex_mesh_collider() -> bool:
+    """Return True when installed Newton's ImplicitMPM natively handles GeoType.CONVEX_MESH."""
+    try:
+        from newton._src.solvers.implicit_mpm import implicit_mpm_model as imm
+
+        src = inspect.getsource(imm._get_shape_mesh)
+    except (AttributeError, ImportError, OSError, TypeError):
+        return False
+    return "CONVEX_MESH" in src
+
+
+def _is_scene_mpm_manager(manager: object) -> bool:
+    """Return whether ``manager`` is WeDojo's ``_SceneMPMManager`` (or a subclass/ref handling Phase 1B)."""
+    if isinstance(manager, type):
+        if bool(getattr(manager, "_handles_phase1b_mpm_options", False)):
+            return True
+        return any(
+            base.__name__ == "_SceneMPMManager" and base.__module__.endswith(".engines.mpm.manager")
+            for base in manager.__mro__
+        )
+    if isinstance(manager, str):
+        return manager.endswith(":_SceneMPMManager") or manager.endswith("._SceneMPMManager")
+    return False
+
+
+def _apply_phase1b_solver_config(
+    solver_cfg: MPMSolverCfg,
+    config: SolverImplicitMPM.Config,
+    *,
+    allow_unhandled: bool = False,
+) -> SolverImplicitMPM.Config:
+    """Forward optional Newton 1.9 Phase 1B MPM knobs when supported by the installed runtime."""
+    for name, default in _PHASE1B_MPM_CONFIG_DEFAULTS:
+        value = getattr(solver_cfg, name, default)
+        if name in ("collider_winding_number", "collider_contact_shielding"):
+            if type(value) is not bool:
+                raise ValueError(f"Invalid MPM {name}={value!r}; expected bool.")
+        elif name == "enable_compliance":
+            if value is not None and type(value) is not bool:
+                raise ValueError(f"Invalid MPM {name}={value!r}; expected bool or None.")
+        elif name == "collider_recovery_time":
+            if value is not None:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, Real)
+                    or not math.isfinite(float(value))
+                    or float(value) < 0.0
+                ):
+                    raise ValueError(f"Invalid MPM {name}={value!r}; expected finite float >= 0 or None.")
+                value = float(value)
+        if hasattr(config, name):
+            if value is not None or name in ("collider_winding_number", "collider_contact_shielding"):
+                setattr(config, name, value)
+        elif not allow_unhandled and (value is not None if default is None else value != default):
+            raise ValueError(
+                f"MPM option {name}={value!r} is not supported by the active Newton "
+                "SolverImplicitMPM.Config or direct NewtonMPMManager."
+            )
+    return config
+
+
+def _make_solver_config(
+    solver_cfg: MPMSolverCfg,
+    scene_prim: Usd.Prim | None = None,
+    *,
+    allow_unhandled_phase1b: bool = True,
+) -> SolverImplicitMPM.Config:
     """Build Newton's implicit MPM config, consuming authored USD when available."""
     collider_velocity_mode = _canonical_collider_velocity_mode(solver_cfg)
     values = {
@@ -80,14 +159,14 @@ def _make_solver_config(solver_cfg: MPMSolverCfg, scene_prim: Usd.Prim | None = 
         "velocity_basis": solver_cfg.velocity_basis,
     }
     if scene_prim is None:
-        return SolverImplicitMPM.Config(**values)
-
-    config = SolverImplicitMPM.Config.create_from_usd(scene_prim)
-    # Retain the cfg's Python values after validating the authored schema. USD
-    # float attributes otherwise quantize grid-sensitive values to float32.
-    for name, value in values.items():
-        setattr(config, name, value)
-    return config
+        config = SolverImplicitMPM.Config(**values)
+    else:
+        config = SolverImplicitMPM.Config.create_from_usd(scene_prim)
+        # Retain the cfg's Python values after validating the authored schema. USD
+        # float attributes otherwise quantize grid-sensitive values to float32.
+        for name, value in values.items():
+            setattr(config, name, value)
+    return _apply_phase1b_solver_config(solver_cfg, config, allow_unhandled=allow_unhandled_phase1b)
 
 
 def _author_mpm_scene_config(scene_prim: Usd.Prim, solver_cfg: MPMSolverCfg) -> None:
@@ -208,15 +287,27 @@ class NewtonMPMManager(NewtonManager):
             SolverImplicitMPM.register_custom_attributes(builder)
 
     @classmethod
+    def _supports_convex_mesh_collider(cls) -> bool:
+        """Return whether this manager's solver accepts ``GeoType.CONVEX_MESH`` directly."""
+        if _native_supports_convex_mesh_collider():
+            return True
+        if bool(getattr(cls, "_handles_convex_mesh_collider", False)):
+            return True
+        return any(
+            base.__name__ == "_SceneMPMManager" and base.__module__.endswith(".engines.mpm.manager")
+            for base in cls.__mro__
+        )
+
+    @classmethod
     def _prepare_builder_for_finalize(cls, builder: ModelBuilder) -> None:
         """Normalize rigid colliders before MPM solver construction.
 
         Newton's implicit MPM solver treats positive-mass body colliders as
         finite-mass colliders. Isaac Lab kinematic assets can import with a
         computed mass, so clear mass and inertia for kinematic bodies to match
-        Newton's direct-builder MPM examples. The solver consumes mesh vertices
-        and indices but only accepts the triangle-mesh geometry type, so classify
-        convex meshes as meshes without changing their geometry.
+        Newton's direct-builder MPM examples. Only rewrite ``GeoType.CONVEX_MESH``
+        to ``GeoType.MESH`` on runtimes/managers that do not handle convex-mesh
+        colliders directly.
         """
         kinematic_flag = int(BodyFlags.KINEMATIC)
         for body_id, flags in enumerate(builder.body_flags):
@@ -225,9 +316,10 @@ class NewtonMPMManager(NewtonManager):
                 builder.body_inv_mass[body_id] = 0.0
                 builder.body_inertia[body_id] = wp.mat33()
                 builder.body_inv_inertia[body_id] = wp.mat33()
-        for shape_id, shape_type in enumerate(builder.shape_type):
-            if shape_type == GeoType.CONVEX_MESH:
-                builder.shape_type[shape_id] = GeoType.MESH
+        if not cls._supports_convex_mesh_collider():
+            for shape_id, shape_type in enumerate(builder.shape_type):
+                if shape_type == GeoType.CONVEX_MESH:
+                    builder.shape_type[shape_id] = GeoType.MESH
 
     @classmethod
     def _create_solver(cls, model: Model, solver_cfg: MPMSolverCfg) -> SolverImplicitMPM:
@@ -239,7 +331,11 @@ class NewtonMPMManager(NewtonManager):
             _author_mpm_scene_config(scene_prim, solver_cfg)
         return SolverImplicitMPM(
             model,
-            _make_solver_config(solver_cfg, scene_prim),
+            _make_solver_config(
+                solver_cfg,
+                scene_prim,
+                allow_unhandled_phase1b=_is_scene_mpm_manager(cls),
+            ),
             temporary_store=TemporaryStore(),
         )
 

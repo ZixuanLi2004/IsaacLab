@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 from isaaclab_newton.physics import NewtonBackendCfg, NewtonBuilderCfg, NewtonCfg, NewtonManager, NewtonSoftContactCfg
 from newton import ModelBuilder
-from newton.solvers import SolverVBD
 
 from isaaclab.sim import BackendCfg, SimulationContext
 from isaaclab.utils import replace
@@ -112,13 +111,21 @@ def test_vbd_solver_force_input_capability(monkeypatch):
     assert NewtonManager._supports_rigid_body_force_input is False
 
 
-@pytest.mark.parametrize("overrides", [{}, {"rigid_compliant_alm": False}], ids=["defaults", "legacy"])
+@pytest.mark.parametrize("overrides", [{}, {"rigid_compliant_alm": True}], ids=["defaults", "explicit_true"])
 def test_vbd_rigid_solver_controls(overrides):
-    """VBD preserves the default controls and explicit legacy-mode selection."""
+    """VBD omits default compliant-ALM / removed legacy AVBD args and preserves buffer controls."""
     physics = importlib.import_module("isaaclab_newton.physics")
-    kwargs = NewtonManager._filter_solver_kwargs(SolverVBD, physics.VBDSolverCfg(**overrides))
-    assert kwargs["rigid_compliant_alm"] is overrides.get("rigid_compliant_alm")
+    kwargs = physics.NewtonVBDManager._resolve_solver_kwargs(physics.VBDSolverCfg(**overrides))
+    assert "rigid_compliant_alm" not in kwargs
+    assert "rigid_contact_k_start" not in kwargs
     assert kwargs["rigid_body_contact_buffer_size"] == 64
+
+
+def test_vbd_rejects_removed_legacy_avbd_mode():
+    """Explicit ``rigid_compliant_alm=False`` (removed in Newton 1.9) is cleanly rejected."""
+    physics = importlib.import_module("isaaclab_newton.physics")
+    with pytest.raises(ValueError, match="rigid_compliant_alm=False"):
+        physics.NewtonVBDManager._resolve_solver_kwargs(physics.VBDSolverCfg(rigid_compliant_alm=False))
 
 
 def test_vbd_compliant_alm_cable_stiffness():
@@ -141,9 +148,9 @@ def test_vbd_compliant_alm_cable_stiffness():
     builder.add_articulation([joint])
     builder.color()
     model = builder.finalize(device="cpu")
-    solver_cfg = physics.VBDSolverCfg(rigid_compliant_alm=True, rigid_body_contact_buffer_size=256)
+    solver_cfg = physics.VBDSolverCfg(rigid_body_contact_buffer_size=256)
     solver = physics.NewtonVBDManager._create_solver(model, solver_cfg)
-    assert solver.rigid_compliant_alm is True
+    assert getattr(solver, "rigid_compliant_alm", True) is True
     assert solver.body_body_contact_indices.size == model.body_count * 256
 
     state_0, state_1 = model.state(), model.state()

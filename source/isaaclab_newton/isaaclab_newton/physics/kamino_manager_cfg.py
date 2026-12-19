@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -30,6 +31,33 @@ def _cfg_to_dict(cfg: Any) -> dict[str, Any]:
     return to_dict(cfg)
 
 
+def _filter_kamino_cfg_kwargs(
+    config_cls: type[Any],
+    kwargs: Mapping[str, Any],
+    *,
+    apgd_cls: type[Any] | None = None,
+) -> dict[str, Any]:
+    """Filter serialized kwargs against ``config_cls`` fields for Newton 1.8 / 1.9 compatibility.
+
+    Drops removed fields (such as ``compl_tolerance`` on Newton 1.9 ``PADMMSolverConfig`` or
+    ``cull_speculative_contacts`` on ``CollisionDetectorConfig``) when absent from the active
+    Newton runtime's dataclass definition.
+    """
+    valid_fields = set(getattr(config_cls, "__dataclass_fields__", {}).keys())
+    filtered: dict[str, Any] = {}
+    for key, value in kwargs.items():
+        if valid_fields and key not in valid_fields:
+            continue
+        if key == "compl_tolerance" and value is None:
+            continue
+        if key == "apgd" and isinstance(value, Mapping) and apgd_cls is not None:
+            apgd_kwargs = _filter_kamino_cfg_kwargs(apgd_cls, value)
+            filtered[key] = apgd_cls(**apgd_kwargs)
+        else:
+            filtered[key] = value
+    return filtered
+
+
 @configclass
 class KaminoPADMMCfg:
     """P-ADMM forward-dynamics solver parameters for Kamino."""
@@ -43,8 +71,8 @@ class KaminoPADMMCfg:
     dual_tolerance: float = 1e-4
     """Dual residual convergence tolerance."""
 
-    compl_tolerance: float = 1e-4
-    """Complementarity residual convergence tolerance."""
+    compl_tolerance: float | None = 1e-4
+    """Complementarity residual convergence tolerance (removed in Newton 1.9; omitted when unsupported)."""
 
     restart_tolerance: float = 0.999
     """Combined primal-dual residual tolerance for acceleration restarts."""
@@ -99,8 +127,8 @@ class KaminoPADMMCfg:
 
 
 @configclass
-class KaminoDVICfg:
-    """DVI forward-dynamics solver parameters for Kamino."""
+class KaminoSCCCfg:
+    """SCC (formerly DVI) forward-dynamics solver parameters for Kamino."""
 
     tolerance: float = 1e-5
     """Convergence tolerance on the projected update size."""
@@ -112,13 +140,13 @@ class KaminoDVICfg:
     """Relaxation factor applied to projected Gauss-Seidel updates."""
 
     max_alternating_iterations: int = 20
-    """Maximum outer DVI iterations."""
+    """Maximum outer SCC/DVI iterations."""
 
     inequality_sweeps_per_iteration: int = 1
-    """Projected Gauss-Seidel sweeps per DVI iteration."""
+    """Projected Gauss-Seidel sweeps per SCC/DVI iteration."""
 
     bilateral_solve_interval: int = 1
-    """DVI iterations between repeated direct bilateral solves."""
+    """SCC/DVI iterations between repeated direct bilateral solves."""
 
     bilateral_solver_type: Literal["LLTB", "LLTBRCM"] = "LLTB"
     """Direct linear solver for the bilateral constraint block."""
@@ -135,6 +163,11 @@ class KaminoDVICfg:
         "key_and_position_with_net_force_backup",
     ] = "key_and_position_with_net_force_backup"
     """Contact warm-start method when ``warmstart_mode`` is ``containers``."""
+
+
+@configclass
+class KaminoDVICfg(KaminoSCCCfg):
+    """Backward-compatible alias for :class:`KaminoSCCCfg` (renamed DVI -> SCC in Newton 1.9)."""
 
 
 @configclass
@@ -327,26 +360,34 @@ class _KaminoSolverCfgBase(NewtonSolverCfg):
     This field is applied by :class:`NewtonKaminoManager` and is not forwarded to Newton.
     """
 
-    def _get_dynamics_solver_config(self) -> tuple[Literal["padmm", "dvi"], dict[str, Any]]:
+    def _get_dynamics_solver_config(self) -> tuple[Literal["padmm", "scc", "dvi"], dict[str, Any]]:
         """Return the selected Newton solver name and its configuration keyword arguments."""
         raise NotImplementedError
 
     def to_solver_config(self) -> SolverKamino.Config:
         """Build a :class:`SolverKamino.Config` from this configuration.
 
+        Compatible with both Newton 1.8 (``dvi`` / ``DVISolverConfig`` / ``DVIAPGDConfig``)
+        and Newton 1.9+ (``scc`` / ``SCCSolverConfig`` / ``SCCAPGDConfig``).
+
         Returns:
             A ``SolverKamino.Config`` instance ready for solver construction.
         """
-        from newton._src.solvers.kamino.config import (
-            CollisionDetectorConfig,
-            ConstrainedDynamicsConfig,
-            ConstraintStabilizationConfig,
-            DVISolverConfig,
-            ForwardKinematicsSolverConfig,
-            MaterialManagerConfig,
-            PADMMSolverConfig,
-        )
+        import newton._src.solvers.kamino.config as kcfg
         from newton.solvers import SolverKamino
+
+        CollisionDetectorConfig = kcfg.CollisionDetectorConfig
+        ConstrainedDynamicsConfig = kcfg.ConstrainedDynamicsConfig
+        ConstraintStabilizationConfig = kcfg.ConstraintStabilizationConfig
+        ForwardKinematicsSolverConfig = kcfg.ForwardKinematicsSolverConfig
+        MaterialManagerConfig = kcfg.MaterialManagerConfig
+        PADMMSolverConfig = kcfg.PADMMSolverConfig
+        scc_solver_cfg_cls = getattr(kcfg, "SCCSolverConfig", None) or getattr(
+            kcfg, "DVISolverConfig", None
+        )
+        scc_apgd_cfg_cls = getattr(kcfg, "SCCAPGDConfig", None) or getattr(
+            kcfg, "DVIAPGDConfig", None
+        )
 
         # Kamino Manager will set the automatic value before calling this method.
         # This is a fallback to true if that mechanism was bypassed.
@@ -356,38 +397,73 @@ class _KaminoSolverCfgBase(NewtonSolverCfg):
 
         collision_detector = None
         if self.use_collision_detector:
-            collision_detector = CollisionDetectorConfig(**_non_none_kwargs(self.collision_detector))
+            cd_kwargs = _filter_kamino_cfg_kwargs(
+                CollisionDetectorConfig, _non_none_kwargs(self.collision_detector)
+            )
+            collision_detector = CollisionDetectorConfig(**cd_kwargs)
+
+        native_fields = set(getattr(SolverKamino.Config, "__dataclass_fields__", {}).keys())
+        scc_field_name = "scc" if "scc" in native_fields else "dvi"
 
         # Initialize all solver configs with default values.
-        solver_config_types = {
+        solver_config_types: dict[str, type[Any]] = {
             "padmm": PADMMSolverConfig,
-            "dvi": DVISolverConfig,
         }
+        if scc_solver_cfg_cls is not None:
+            solver_config_types[scc_field_name] = scc_solver_cfg_cls
         solver_configs = {name: config_type() for name, config_type in solver_config_types.items()}
 
         # Overwrite the selected dynamics solver's config with the user-provided config.
         dynamics_solver, active_solver_kwargs = self._get_dynamics_solver_config()
-        solver_configs[dynamics_solver] = solver_config_types[dynamics_solver](**active_solver_kwargs)
-
-        # Build the final solver config.
-        config = SolverKamino.Config(
-            dynamics_solver=dynamics_solver,
-            integrator=self.integrator,
-            use_collision_detector=self.use_collision_detector,
-            use_fk_solver=use_fk_solver,
-            sparse_jacobian=self.sparse_jacobian,
-            sparse_dynamics=self.sparse_dynamics,
-            rotation_correction=self.rotation_correction,
-            angular_velocity_damping=self.angular_velocity_damping,
-            collect_solver_info=self.collect_solver_info,
-            compute_solution_metrics=self.compute_solution_metrics,
-            collision_detector=collision_detector,
-            fk=ForwardKinematicsSolverConfig(**_cfg_to_dict(self.fk)),
-            constraints=ConstraintStabilizationConfig(**_cfg_to_dict(self.constraints)),
-            dynamics=None if self.dynamics is None else ConstrainedDynamicsConfig(**_cfg_to_dict(self.dynamics)),
-            materials=MaterialManagerConfig(**_cfg_to_dict(self.materials)),
-            **solver_configs,
+        if dynamics_solver in ("scc", "dvi"):
+            dynamics_solver = scc_field_name
+        active_cfg_cls = solver_config_types[dynamics_solver]
+        filtered_active_kwargs = _filter_kamino_cfg_kwargs(
+            active_cfg_cls,
+            active_solver_kwargs,
+            apgd_cls=scc_apgd_cfg_cls if dynamics_solver == scc_field_name else None,
         )
+        solver_configs[dynamics_solver] = active_cfg_cls(**filtered_active_kwargs)
+
+        # Build the final solver config, filtering against the active Newton version's fields.
+        config_kwargs = _filter_kamino_cfg_kwargs(
+            SolverKamino.Config,
+            {
+                "dynamics_solver": dynamics_solver,
+                "integrator": self.integrator,
+                "use_collision_detector": self.use_collision_detector,
+                "use_fk_solver": use_fk_solver,
+                "sparse_jacobian": self.sparse_jacobian,
+                "sparse_dynamics": self.sparse_dynamics,
+                "rotation_correction": self.rotation_correction,
+                "angular_velocity_damping": self.angular_velocity_damping,
+                "collect_solver_info": self.collect_solver_info,
+                "compute_solution_metrics": self.compute_solution_metrics,
+                "collision_detector": collision_detector,
+                "fk": ForwardKinematicsSolverConfig(
+                    **_filter_kamino_cfg_kwargs(ForwardKinematicsSolverConfig, _cfg_to_dict(self.fk))
+                ),
+                "constraints": ConstraintStabilizationConfig(
+                    **_filter_kamino_cfg_kwargs(
+                        ConstraintStabilizationConfig, _cfg_to_dict(self.constraints)
+                    )
+                ),
+                "dynamics": (
+                    None
+                    if self.dynamics is None
+                    else ConstrainedDynamicsConfig(
+                        **_filter_kamino_cfg_kwargs(
+                            ConstrainedDynamicsConfig, _cfg_to_dict(self.dynamics)
+                        )
+                    )
+                ),
+                "materials": MaterialManagerConfig(
+                    **_filter_kamino_cfg_kwargs(MaterialManagerConfig, _cfg_to_dict(self.materials))
+                ),
+                **solver_configs,
+            },
+        )
+        config = SolverKamino.Config(**config_kwargs)
         config.validate()
         return config
 
@@ -405,12 +481,24 @@ class KaminoPADMMSolverCfg(_KaminoSolverCfgBase):
 
 
 @configclass
+class KaminoSCCSolverCfg(_KaminoSolverCfgBase):
+    """Configuration for Kamino with the SCC (formerly DVI) forward-dynamics solver."""
+
+    dynamics_solver_cfg: KaminoSCCCfg = field(default_factory=KaminoSCCCfg)
+    """SCC/DVI forward-dynamics solver parameters."""
+
+    def _get_dynamics_solver_config(self) -> tuple[Literal["scc"], dict[str, Any]]:
+        """Return SCC and its configuration keyword arguments (translated to DVI on Newton 1.8)."""
+        return "scc", _cfg_to_dict(self.dynamics_solver_cfg)
+
+
+@configclass
 class KaminoDVISolverCfg(_KaminoSolverCfgBase):
-    """Configuration for Kamino with the DVI forward-dynamics solver."""
+    """Configuration for Kamino with the DVI/SCC forward-dynamics solver."""
 
     dynamics_solver_cfg: KaminoDVICfg = field(default_factory=KaminoDVICfg)
-    """DVI forward-dynamics solver parameters."""
+    """DVI/SCC forward-dynamics solver parameters."""
 
     def _get_dynamics_solver_config(self) -> tuple[Literal["dvi"], dict[str, Any]]:
-        """Return DVI and its configuration keyword arguments."""
+        """Return DVI and its configuration keyword arguments (translated to SCC on Newton 1.9+)."""
         return "dvi", _cfg_to_dict(self.dynamics_solver_cfg)

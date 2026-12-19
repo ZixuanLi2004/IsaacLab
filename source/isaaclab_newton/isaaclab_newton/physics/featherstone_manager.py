@@ -23,7 +23,10 @@ class NewtonFeatherstoneManager(NewtonManager):
     @classmethod
     def _create_solver(cls, model: Model, solver_cfg: FeatherstoneSolverCfg) -> SolverFeatherstone:
         """Construct the configured Featherstone solver."""
-        return SolverFeatherstone(model, **cls._filter_solver_kwargs(SolverFeatherstone, solver_cfg))
+        solver_kwargs = cls._filter_solver_kwargs(SolverFeatherstone, solver_cfg)
+        # friction_smoothing is deprecated in Newton 1.8 and removed in Newton 1.9.
+        solver_kwargs.pop("friction_smoothing", None)
+        return SolverFeatherstone(model, **solver_kwargs)
 
     @classmethod
     def _build_solver(cls, model: Model, solver_cfg: FeatherstoneSolverCfg) -> None:

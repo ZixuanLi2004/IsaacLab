@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import warp as wp
-from newton import JointType
+from newton import JointType, Model
 from newton.selection import ArticulationView
 
 from pxr import UsdPhysics
@@ -20,6 +20,7 @@ from pxr import UsdPhysics
 from isaaclab.sensors.joint_wrench import BaseJointWrenchSensor
 from isaaclab.sim.utils.queries import resolve_matching_prims_from_source
 
+from isaaclab_newton.assets.articulation.indexed_bindings import view_uses_explicit_indices
 from isaaclab_newton.physics import NewtonManager
 
 from .joint_wrench_sensor_data import JointWrenchSensorData
@@ -66,13 +67,17 @@ class JointWrenchSensor(BaseJointWrenchSensor):
         self._data = JointWrenchSensorData()
         self._root_view: ArticulationView | None = None
         self._sim_bind_body_parent_f: wp.array | None = None
+        self._sim_bind_body_parent_f_source: wp.array | None = None
         self._sim_bind_body_q: wp.array | None = None
         self._sim_bind_body_com: wp.array | None = None
         self._sim_bind_joint_X_c: wp.array | None = None
         self._joint_child: wp.array | None = None
         self._num_joints: int = 0
 
-        NewtonManager.request_extended_state_attribute("body_parent_f")
+        if hasattr(NewtonManager, "request_observable"):
+            NewtonManager.request_observable("body_parent_f")
+        else:
+            NewtonManager.request_extended_state_attribute("body_parent_f")
 
     def __str__(self) -> str:
         """String representation of the sensor instance."""
@@ -123,6 +128,55 @@ class JointWrenchSensor(BaseJointWrenchSensor):
     Implementation
     """
 
+    def _can_cache_body_parent_f_alias(self, raw: wp.array | None = None) -> bool:
+        """Return whether ``self._root_view.get_attribute('body_parent_f', ...)`` is a true zero-copy alias."""
+        view = self._root_view
+        if view is None:
+            return False
+        if bool(getattr(view, "is_sparse", False)) or view_uses_explicit_indices(view):
+            return False
+        freq_layouts = getattr(view, "frequency_layouts", None) or {}
+        body_layout = freq_layouts.get(Model.AttributeFrequency.BODY)
+        if body_layout is not None and getattr(body_layout, "indices", None) is not None:
+            return False
+        if raw is not None and (hasattr(raw, "_explicit_source") or hasattr(raw, "_staging_array")):
+            return False
+        return True
+
+    def _resolve_body_parent_f_binding(self, state_0=None) -> wp.array | None:
+        """Bind ``body_parent_f`` from solver observables first, falling back to legacy state on Newton 1.8."""
+        if self._root_view is None:
+            return None
+        observables = NewtonManager.get_observables() if hasattr(NewtonManager, "get_observables") else None
+        obs_bpf = getattr(observables, "body_parent_f", None) if observables is not None else None
+        if obs_bpf is not None:
+            source, source_arr = observables, obs_bpf
+        else:
+            state = NewtonManager.get_state_0() if state_0 is None else state_0
+            legacy_bpf = getattr(state, "body_parent_f", None) if state is not None else None
+            if legacy_bpf is None:
+                self._sim_bind_body_parent_f = None
+                self._sim_bind_body_parent_f_source = None
+                return None
+            source, source_arr = state, legacy_bpf
+
+        can_cache_view = self._can_cache_body_parent_f_alias()
+        if (
+            can_cache_view
+            and self._sim_bind_body_parent_f_source is source_arr
+            and self._sim_bind_body_parent_f is not None
+        ):
+            return self._sim_bind_body_parent_f
+
+        raw = self._root_view.get_attribute("body_parent_f", source)
+        binding = raw[:, 0]
+        self._sim_bind_body_parent_f = binding
+        if can_cache_view and self._can_cache_body_parent_f_alias(raw):
+            self._sim_bind_body_parent_f_source = source_arr
+        else:
+            self._sim_bind_body_parent_f_source = None
+        return binding
+
     def _initialize_impl(self) -> None:
         """PHYSICS_READY callback: builds the articulation view and binds model / state arrays."""
         super()._initialize_impl()
@@ -159,16 +213,14 @@ class JointWrenchSensor(BaseJointWrenchSensor):
                 f" Check the articulation at '{root_prim_path_expr}'."
             )
 
-        try:
-            body_parent_f = self._root_view.get_attribute("body_parent_f", state_0)
-        except AttributeError as err:
+        body_parent_f = self._resolve_body_parent_f_binding(state_0=state_0)
+        if body_parent_f is None and getattr(NewtonManager, "_solver", None) is not None:
             raise RuntimeError(
-                f"Joint wrench sensor '{self.cfg.prim_path}': Newton state does not expose"
-                " 'body_parent_f'. Construct the sensor before sim startup so the extended-state"
-                " request is forwarded to the model builder."
-            ) from err
+                f"Joint wrench sensor '{self.cfg.prim_path}': neither solver observables nor Newton state"
+                " expose 'body_parent_f'. Construct the sensor before sim startup so the observable request"
+                " is registered before solver initialization."
+            )
 
-        self._sim_bind_body_parent_f = body_parent_f[:, 0]
         self._sim_bind_body_q = self._root_view.get_link_transforms(state_0)[:, 0]
         self._sim_bind_body_com = self._root_view.get_attribute("body_com", model)[:, 0]
         self._sim_bind_joint_X_c = wp.array(
@@ -194,17 +246,24 @@ class JointWrenchSensor(BaseJointWrenchSensor):
         Args:
             env_mask: A mask containing which environments need to be updated. Shape is (num_envs)
         """
-        if self._sim_bind_body_parent_f is None:
+        if self._root_view is None:
             raise RuntimeError(
                 f"Joint wrench sensor '{self.cfg.prim_path}': not initialized."
                 " Access sensor data only after sim.reset() has been called."
+            )
+        body_parent_f = self._resolve_body_parent_f_binding()
+        if body_parent_f is None:
+            raise RuntimeError(
+                f"Joint wrench sensor '{self.cfg.prim_path}': neither solver observables nor Newton state"
+                " expose 'body_parent_f'. Construct the sensor before sim startup so the observable request"
+                " is registered before solver initialization."
             )
         wp.launch(
             joint_wrench_to_incoming_joint_frame_kernel,
             dim=(self._num_envs, self._num_joints),
             inputs=[
                 env_mask,
-                self._sim_bind_body_parent_f,
+                body_parent_f,
                 self._sim_bind_body_q,
                 self._sim_bind_body_com,
                 self._sim_bind_joint_X_c,
@@ -216,7 +275,7 @@ class JointWrenchSensor(BaseJointWrenchSensor):
         )
 
     def _invalidate_initialize_callback(self, event) -> None:
-        """Drop view, cached sizes, and buffers; re-register the extended-state request.
+        """Drop view, cached sizes, and buffers; re-register the observable request.
 
         Args:
             event: An invalidate event.
@@ -224,6 +283,7 @@ class JointWrenchSensor(BaseJointWrenchSensor):
         super()._invalidate_initialize_callback(event)
         self._root_view = None
         self._sim_bind_body_parent_f = None
+        self._sim_bind_body_parent_f_source = None
         self._sim_bind_body_q = None
         self._sim_bind_body_com = None
         self._sim_bind_joint_X_c = None
@@ -234,4 +294,7 @@ class JointWrenchSensor(BaseJointWrenchSensor):
         self._data._body_names = []
         self._data._force_ta = None
         self._data._torque_ta = None
-        NewtonManager.request_extended_state_attribute("body_parent_f")
+        if hasattr(NewtonManager, "request_observable"):
+            NewtonManager.request_observable("body_parent_f")
+        else:
+            NewtonManager.request_extended_state_attribute("body_parent_f")

@@ -1706,10 +1706,15 @@ class ArticulationData(BaseArticulationData):
         self._sim_bind_body_external_wrench = self._indexed_bindings.get_attribute(
             "body_f", SimulationManager.get_state_0()
         )[:, 0]
+        self._sim_bind_body_parent_f = None
         try:
-            self._sim_bind_body_parent_f = self._indexed_bindings.get_attribute(
-                "body_parent_f", SimulationManager.get_state_0()
-            )[:, 0]
+            obs = SimulationManager.get_observables() if hasattr(SimulationManager, "get_observables") else None
+            if obs is not None and getattr(obs, "body_parent_f", None) is not None:
+                self._sim_bind_body_parent_f = self._root_view.get_attribute("body_parent_f", obs)[:, 0]
+            elif getattr(SimulationManager.get_state_0(), "body_parent_f", None) is not None:
+                self._sim_bind_body_parent_f = self._indexed_bindings.get_attribute(
+                    "body_parent_f", SimulationManager.get_state_0()
+                )[:, 0]
         except Exception:
             self._sim_bind_body_parent_f = None
         # -- joint properties

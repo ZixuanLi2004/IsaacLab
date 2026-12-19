@@ -11,7 +11,7 @@ import logging
 
 import numpy as np
 import warp as wp
-from newton import Contacts, Model
+from newton import Model
 from newton.solvers import SolverMuJoCo
 
 from isaaclab.physics import PhysicsManager
@@ -93,11 +93,10 @@ class NewtonMJWarpManager(NewtonManager):
             super()._initialize_contacts()
             return
         if cls._solver is not None:
-            NewtonManager._contacts = Contacts(
+            NewtonManager._contacts = cls._create_contacts(
                 rigid_contact_max=cls._solver.get_max_contact_count(),
                 soft_contact_max=0,
                 device=PhysicsManager._device,
-                requested_attributes=cls.backend.model.get_requested_contact_attributes(),
             )
 
     @classmethod

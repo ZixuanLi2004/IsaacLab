@@ -306,6 +306,7 @@ def test_fixed_joint_selection(sim, monkeypatch, root_type):
     """Select tree welds independently of control joints, with world roots and loops excluded."""
     from isaaclab_newton.sensors.joint_wrench import joint_wrench_sensor as sensor_module
     from newton.selection import ArticulationView
+    from newton.solvers import SolverBase
 
     # Another articulation precedes the sensor's target in each world. The target has no
     # movable internal joints; base, mount, and tool form a tree with an additional loop weld.
@@ -327,13 +328,29 @@ def test_fixed_joint_selection(sim, monkeypatch, root_type):
     world.add_joint_fixed(tool, base, label="loop_weld")
 
     builder = newton.ModelBuilder()
-    builder.request_state_attributes("body_parent_f")
+    use_observables = hasattr(sensor_module.NewtonManager, "get_observables") and hasattr(
+        SolverBase, "ObservableKind"
+    )
+    if not use_observables and hasattr(builder, "request_state_attributes"):
+        builder.request_state_attributes("body_parent_f")
     for env in range(2):
         # Distinct anchors catch accidental broadcasting of the first world's joint frames.
         world.joint_X_c[wrist_joint] = wp.transform(wp.vec3(0.1 * (env + 1), 0.0, 0.0), wp.quat_identity())
         builder.add_world(world, label_prefix=f"/World/envs/env_{env}")
     model = builder.finalize(device="cpu")
     state = model.state()
+    if use_observables:
+
+        class _BodyParentFObsSolver(SolverBase):
+            SUPPORTED_OBSERVABLES = frozenset({SolverBase.ObservableKind.BODY_PARENT_F})
+
+            def step(self, state_in, state_out, control, contacts, dt, *, observables=None):
+                pass
+
+        obs = _BodyParentFObsSolver(model).observables({SolverBase.ObservableKind.BODY_PARENT_F})
+        monkeypatch.setattr(sensor_module.NewtonManager, "get_observables", lambda: obs)
+    else:
+        obs = None
     root_expr = "/World/envs/env_.*/Robot"
     views = {}
     view_factory = Mock(wraps=ArticulationView)
@@ -361,4 +378,5 @@ def test_fixed_joint_selection(sim, monkeypatch, root_type):
     assert view_factory.call_count == 1
     assert view.joint_count == int(root_type == newton.JointType.REVOLUTE)
     assert len(views) == 1
-    assert sensor._sim_bind_body_parent_f.ptr == view.get_attribute("body_parent_f", state).ptr
+    expected_source = obs if use_observables else state
+    assert sensor._sim_bind_body_parent_f.ptr == view.get_attribute("body_parent_f", expected_source).ptr

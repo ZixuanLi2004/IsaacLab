@@ -13,8 +13,6 @@ from isaaclab_newton.physics.vbd_manager import NewtonVBDManager
 from newton import Contacts, Control, Model, State
 from newton.solvers import SolverBase, SolverMuJoCo, SolverVBD
 
-from isaaclab.physics import PhysicsManager
-
 from .kernels import _kernel_body_particle_reaction
 from .newton_manager_cfg import CoupledMJWarpVBDSolverCfg
 
@@ -34,17 +32,6 @@ class NewtonCoupledMJWarpVBDManager(NewtonVBDManager):
     @classmethod
     def step(cls) -> None:
         """Step the physics simulation."""
-        sim = PhysicsManager._sim
-        if sim is None or not sim.is_playing():
-            return
-
-        # Notify both sub-solvers of model changes.
-        if cls._model_changes:
-            with wp.ScopedDevice(PhysicsManager._device):
-                for change in cls._model_changes:
-                    cls._rigid_solver.notify_model_changed(change)
-                    cls._soft_solver.notify_model_changed(change)
-                NewtonManager._model_changes = set()
         super().step()
 
     @classmethod
@@ -66,13 +53,29 @@ class NewtonCoupledMJWarpVBDManager(NewtonVBDManager):
 
         cls._rigid_solver = solver_cfg.rigid_solver_cfg.class_type._create_solver(model, solver_cfg.rigid_solver_cfg)
         cls._soft_solver = solver_cfg.soft_solver_cfg.class_type._create_solver(model, solver_cfg.soft_solver_cfg)
+        try:
+            import inspect
 
-        # The base lifecycle needs a solver slot; substeps use the two solvers above.
+            cls._rigid_step_accepts_observables = (
+                "observables" in inspect.signature(cls._rigid_solver.step).parameters
+            )
+        except (TypeError, ValueError):
+            cls._rigid_step_accepts_observables = False
+
+        # The base lifecycle needs a solver slot; concrete observable & notification routing
+        # is registered on NewtonManager so base-class sensor/asset calls hit the real solvers.
         NewtonManager._solver = SolverBase(model)
+        NewtonManager._observable_solver_override = cls._rigid_solver
+        NewtonManager._notify_model_changed_delegates = (cls._rigid_solver, cls._soft_solver)
         NewtonManager._use_single_state = False
         NewtonManager._supports_contact_sensors = False
         NewtonManager._needs_collision_pipeline = True
         NewtonManager._supports_rigid_body_force_input = True
+
+    @classmethod
+    def _observable_solver(cls) -> SolverBase | None:
+        """Delegate observable provisioning to the concrete rigid solver."""
+        return cls._rigid_solver if cls._rigid_solver is not None else cls._solver
 
     @classmethod
     def _step_solver(
@@ -109,6 +112,9 @@ class NewtonCoupledMJWarpVBDManager(NewtonVBDManager):
         cls._rigid_solver = None
         cls._soft_solver = None
         cls._coupling_mode = None
+        cls._rigid_step_accepts_observables = False
+        NewtonManager._observable_solver_override = None
+        NewtonManager._notify_model_changed_delegates = ()
 
     @classmethod
     def _simulate_physics_only(cls) -> None:
@@ -156,7 +162,11 @@ class NewtonCoupledMJWarpVBDManager(NewtonVBDManager):
     @classmethod
     def _rigid_step(cls, state_in: State, state_out: State, control: Control, dt: float) -> None:
         """Advance rigid bodies with the configured sub-solver."""
-        cls._rigid_solver.step(state_in, state_out, control, None, dt)
+        obs = cls._solver_observables
+        if obs is not None and getattr(cls, "_rigid_step_accepts_observables", False):
+            cls._rigid_solver.step(state_in, state_out, control, None, dt, observables=obs)
+        else:
+            cls._rigid_solver.step(state_in, state_out, control, None, dt)
 
     @classmethod
     def _apply_reactions(cls, state: State, state_prev: State, dt: float) -> None:

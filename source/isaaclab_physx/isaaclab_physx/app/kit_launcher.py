@@ -43,9 +43,79 @@ from isaaclab.utils.renderers import ISAAC_RTX_SHOW_ALL_PARTITIONS_BY_DEFAULT_SE
 logger = logging.getLogger(__name__)
 
 _FABRIC_GPU_INTEROP_ENV = "ISAACLAB_FABRIC_USE_GPU_INTEROP"
+_SYNC_LOADS_ENV = "ISAACLAB_SYNC_LOADS"
+_SYNC_LOADS_SETTINGS: tuple[str, ...] = (
+    "/rtx/materialDb/syncLoads",
+    "/rtx/hydra/materialSyncLoads",
+    "/omni/kit/plugin/syncUsdLoads",
+)
+
+
+def _parse_optional_bool(value: object, *, name: str) -> bool | None:
+    """Parse an optional boolean setting from a launcher kwarg or environment variable."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        raise ValueError(f"Invalid value for `{name}`: {value!r}. Expected a boolean (0, 1, true, false).")
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "":
+            return None
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    raise ValueError(f"Invalid value for `{name}`: {value!r}. Expected a boolean (0, 1, true, false).")
+
+SIGINT_EXIT_CODE: int = 128 + int(signal.SIGINT)
+"""Standard POSIX / Kit 110.4.2+ exit code for ``SIGINT`` (130)."""
+
+SIGINT_COMPAT_EXIT_CODES: frozenset[int] = frozenset({1, SIGINT_EXIT_CODE})
+"""Exit codes recognized as ``SIGINT`` termination across Kit 110.4.0 (1) and 110.4.2+ (130)."""
+
+
+def _resolve_exit_code(
+    exit_code: int = 0,
+    *,
+    exc: BaseException | None = None,
+    exc_type: type[BaseException] | None = None,
+) -> int:
+    """Resolve the process exit code across Kit 110.4.0 and 110.4.2+ / Isaac Sim 6.3.
+
+    Preserves explicit non-zero exit codes, maps ``KeyboardInterrupt`` to ``130``
+    (``128 + SIGINT``), preserves ``SystemExit`` status codes, and maps unhandled
+    exceptions to ``1``.
+    """
+    if exit_code:
+        return int(exit_code)
+    if exc is None and exc_type is None:
+        exc_type, exc, _ = sys.exc_info()
+    if isinstance(exc, KeyboardInterrupt) or (
+        isinstance(exc_type, type) and issubclass(exc_type, KeyboardInterrupt)
+    ):
+        return SIGINT_EXIT_CODE
+    if isinstance(exc, SystemExit):
+        code = exc.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return int(code)
+        return 1
+    if exc is not None or exc_type is not None:
+        return 1
+    return 0
+
+
+def is_sigint_exit_code(exit_code: int) -> bool:
+    """Return True if *exit_code* represents ``SIGINT`` termination on Kit 110.4.0 or 110.4.2+."""
+    return int(exit_code) in SIGINT_COMPAT_EXIT_CODES or int(exit_code) == -int(signal.SIGINT)
 
 _SIM_APP_CONFIG_KEYS = frozenset(
-    ("headless", "hide_ui", "physics_gpu", "multi_gpu", "limit_cpu_threads", "width", "height")
+    ("headless", "hide_ui", "physics_gpu", "multi_gpu", "limit_cpu_threads", "width", "height", "sync_loads")
 )
 """Launcher arguments forwarded to the :class:`SimulationApp` config."""
 
@@ -210,10 +280,14 @@ class KitLauncher(SimulationLauncher):
         # Re-run path sanitization.  Kit and its extensions may have inserted
         # additional ``pip_prebundle`` or conflicting extension directories onto
         # ``sys.path`` during startup.  A second pass ensures pip-installed
-        # packages still take priority over bundled copies.
-        from isaaclab import _deprioritize_prebundle_paths
+        # packages still take priority over bundled copies, and verifies USD
+        # schema registration once ``pxr`` is loaded.
+        import isaaclab as _isaaclab
 
-        _deprioritize_prebundle_paths()
+        _isaaclab._deprioritize_prebundle_paths()
+        ensure_usd_schemas_registered = getattr(_isaaclab, "ensure_usd_schemas_registered", None)
+        if callable(ensure_usd_schemas_registered):
+            ensure_usd_schemas_registered()
 
         # Hide the stop button in the toolbar
         self._set_toolbar_button_visible("_stop_button", False)
@@ -240,20 +314,36 @@ class KitLauncher(SimulationLauncher):
         # the CI runner greps this marker for hang detection; __stderr__ survives
         # stdout being redirected to /dev/null during app creation
         print("[ISAACLAB] KitLauncher initialization complete", file=sys.__stderr__, flush=True)
-        # Kit exits 0 from inside close() and from its own SIGINT handler: close with the real
-        # status at exit, and let Ctrl-C unwind user code. Other signals keep their default action.
-        atexit.register(lambda: self._app.close(exit_code=1 if getattr(sys, "last_exc", None) is not None else 0))
+        # Kit 110.4.0 exits 0 from inside close() and from its own SIGINT handler, while
+        # Kit 110.4.2+ / Isaac Sim 6.3 report 130 for SIGINT and 1 for uncaught exceptions:
+        # close with the truthful status at exit, and let Ctrl-C unwind user code.
+        self._closed = False
+        atexit.register(self._atexit_close)
         signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    def _atexit_close(self) -> None:
+        """Close Kit at process exit with truthful exit status (130 on SIGINT, 1 on uncaught error)."""
+        if self._app is None or getattr(self, "_closed", False):
+            return
+        last_exc = getattr(sys, "last_exc", None)
+        last_type = getattr(sys, "last_type", None) if last_exc is None else type(last_exc)
+        exit_code = _resolve_exit_code(0, exc=last_exc, exc_type=last_type)
+        self._closed = True
+        self._app.close(exit_code=exit_code)
 
     def close(self, exit_code: int = 0) -> None:
         """Close the Kit app this launcher started; another SIGINT forces exit."""
         if self._app is not None:
+            resolved_exit_code = int(exit_code)
+            if resolved_exit_code == 0 and isinstance(sys.exc_info()[1], KeyboardInterrupt):
+                resolved_exit_code = SIGINT_EXIT_CODE
             previous_handler = signal.signal(signal.SIGINT, signal.SIG_DFL)
             try:
                 # let callbacks queued by the closing simulation run before shutdown
                 self._app.update()
-                self._app.close(exit_code=exit_code)
+                self._app.close(exit_code=resolved_exit_code)
             finally:
+                self._closed = True
                 signal.signal(signal.SIGINT, previous_handler)
 
     """
@@ -447,6 +537,11 @@ class KitLauncher(SimulationLauncher):
     # Set by :meth:`_resolve_xr_settings`. Defaulted here so :meth:`_resolve_headless_settings`
     # stays independent of resolver call order and of whether XR was resolved at all.
     _xr_auto_start: bool = False
+    # Set by :meth:`_resolve_sync_loads_settings`. Defaulted to ``None`` so callers that omit
+    # ``sync_loads`` (and tests that construct bare instances with ``__new__``) preserve Kit's
+    # default behavior without emitting extra CLI arguments or settings overrides.
+    _sync_loads: bool | None = None
+    _sync_loads_user_overridden: frozenset[str] = frozenset()
 
     def _config_resolution(self, launcher_args: dict):
         """Resolve the input arguments and environment variables.
@@ -455,6 +550,9 @@ class KitLauncher(SimulationLauncher):
             launcher_args: A dictionary of all input arguments passed to the class object.
         """
         self._kit_visualizer = bool(launcher_args.get("kit_visualizer", False))
+        self._sync_loads = None
+        self._sync_loads_user_overridden = frozenset()
+        self._sync_loads_user_override_values: dict[str, bool] = {}
         self._resolve_livestream_settings(launcher_args)
         # XR must be resolved before headless so that XR can prevent
         # visualizer-intent-based headless forcing.
@@ -465,17 +563,36 @@ class KitLauncher(SimulationLauncher):
         self._resolve_device_settings(launcher_args)
         self._resolve_experience_file(launcher_args)
         self._resolve_anim_recording_settings(launcher_args)
+        self._resolve_sync_loads_settings(launcher_args)
         self._resolve_kit_args(launcher_args)
 
         # Prepare final simulation app config
         # Remove all values from input keyword args which are not meant for SimulationApp
         # Assign all the passed settings to a dictionary for the simulation app
-        self._sim_app_config = {key: launcher_args[key] for key in _SIM_APP_CONFIG_KEYS & launcher_args.keys()}
+        self._sim_app_config = {
+            key: launcher_args[key]
+            for key in _SIM_APP_CONFIG_KEYS & launcher_args.keys()
+            if key != "sync_loads"
+        }
+        if self._sync_loads is not None:
+            self._sim_app_config["sync_loads"] = self._sync_loads
         # Headless Kit still creates an updating default viewport. Keep it for
         # visualizers, recording, streaming and XR; sensor render products are independent.
         self._sim_app_config["disable_viewport_updates"] = self._headless and not (
             self._render_viewport or self._kit_visualizer or self._xr
         )
+
+    def _resolve_sync_loads_settings(self, launcher_args: dict) -> bool | None:
+        """Resolve ``sync_loads`` for Kit 6.2 and Kit 6.3 / 110.4.2+ compatibility.
+
+        Checks ``launcher_args["sync_loads"]`` first, then ``ISAACLAB_SYNC_LOADS``. When neither
+        is provided, preserves any pre-set ``self._sync_loads`` (which defaults to ``None``).
+        """
+        if "sync_loads" in launcher_args and launcher_args["sync_loads"] is not None:
+            self._sync_loads = _parse_optional_bool(launcher_args["sync_loads"], name="sync_loads")
+        elif _SYNC_LOADS_ENV in os.environ:
+            self._sync_loads = _parse_optional_bool(os.environ[_SYNC_LOADS_ENV], name=_SYNC_LOADS_ENV)
+        return self._sync_loads
 
     def _resolve_livestream_settings(self, launcher_args: dict):
         """Resolve livestream related settings."""
@@ -766,6 +883,34 @@ class KitLauncher(SimulationLauncher):
             if not any(arg.partition("=")[0] == setting for arg in sys.argv + self._kit_args):
                 self._kit_args.append(argument)
 
+        # Forward explicit sync_loads intent with lowercase boolean literals so Kit 110.4.2+ /
+        # Isaac Sim 6.3 and 6.2 both apply consistent sync-load settings without colliding with
+        # explicit user overrides in sys.argv or --kit_args. Capture explicit per-setting values
+        # so _load_extensions can restore them after SimulationApp's startup reset.
+        sync_loads = self._sync_loads
+        overridden_sync_loads: dict[str, bool] = {}
+        existing_args = sys.argv + self._kit_args
+        for setting_path in _SYNC_LOADS_SETTINGS:
+            setting = f"--{setting_path}"
+            for arg in existing_args:
+                key, sep, raw_val = arg.partition("=")
+                if key == setting:
+                    if not sep or not raw_val.strip():
+                        raise ValueError(
+                            f"Invalid {setting} argument {arg!r}; expected {setting}=<true|false>."
+                        )
+                    parsed = _parse_optional_bool(raw_val, name=setting_path)
+                    if parsed is None:
+                        raise ValueError(
+                            f"Invalid {setting} argument {arg!r}; expected {setting}=<true|false>."
+                        )
+                    overridden_sync_loads[setting_path] = parsed
+            if sync_loads is not None and setting_path not in overridden_sync_loads:
+                value_str = "true" if sync_loads else "false"
+                self._kit_args.append(f"{setting}={value_str}")
+        self._sync_loads_user_overridden = frozenset(overridden_sync_loads)
+        self._sync_loads_user_override_values = dict(overridden_sync_loads)
+
         sys.argv += self._kit_args
 
     def _create_app(self):
@@ -841,6 +986,16 @@ class KitLauncher(SimulationLauncher):
             settings.set("/isaaclab/anim_recording/enabled", True)
             settings.set("/isaaclab/anim_recording/start_time", self._anim_recording[0])
             settings.set("/isaaclab/anim_recording/stop_time", self._anim_recording[1])
+
+        override_values = getattr(self, "_sync_loads_user_override_values", {})
+        if self._sync_loads is not None or override_values:
+            for setting_path in _SYNC_LOADS_SETTINGS:
+                if setting_path in override_values:
+                    override_val = override_values[setting_path]
+                    if override_val is not None:
+                        settings.set(setting_path, override_val)
+                elif self._sync_loads is not None:
+                    settings.set(setting_path, self._sync_loads)
 
     def _set_toolbar_button_visible(self, button_name: str, visible: bool):
         """Show and enable, or hide and disable, a button of the toolbar's play button group.

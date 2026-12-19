@@ -1319,7 +1319,21 @@ class NewtonVisualizer(BaseVisualizer):
                     self._viewer.log_state(state)
                     contacts = NewtonManager.get_contacts()
                     if contacts is not None:
-                        self._viewer.log_contacts(contacts, state)
+                        obs = NewtonManager.get_observables() if hasattr(NewtonManager, "get_observables") else None
+                        viewer_model = getattr(self._viewer, "model", None)
+                        use_obs = (
+                            obs is not None
+                            and getattr(obs, "contact_f", None) is not None
+                            and (viewer_model is None or getattr(obs, "model", None) is viewer_model)
+                            and getattr(obs, "contacts", None) is contacts
+                        )
+                        if use_obs:
+                            try:
+                                self._viewer.log_contacts(contacts, state, observables=obs)
+                            except TypeError:
+                                self._viewer.log_contacts(contacts, state)
+                        else:
+                            self._viewer.log_contacts(contacts, state)
                     else:
                         self._log_scene_contact_sensor_arrows(num_envs)
                     self._render_markers(num_envs)

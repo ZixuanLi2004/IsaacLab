@@ -86,7 +86,7 @@ def _resolve_articulation_root_prim_path_expr(cfg: ArticulationCfg) -> str:
     return resolve_matching_prims_from_source(cfg.prim_path, **resolve_kwargs)[0][1]
 
 
-from .indexed_bindings import indexed_write
+from .indexed_bindings import create_articulation_view, indexed_write
 
 
 class Articulation(BaseArticulation):
@@ -702,6 +702,8 @@ class Articulation(BaseArticulation):
         # resolve all indices
         env_ids = self._resolve_env_ids(env_ids)
         self.assert_shape_and_dtype(root_pose, (env_ids.shape[0],), wp.transformf, "root_pose")
+        if not self.root_view.is_floating_base:
+            SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
         # Warp kernels can ingest torch tensors directly, so we don't need to convert to warp arrays here.
         wp.launch(
             shared_kernels.set_root_link_pose_to_sim_index_kernel(env_ids),
@@ -716,8 +718,12 @@ class Articulation(BaseArticulation):
             device=self.device,
         )
         # Nonfloating root bindings write model.joint_X_p, not state.joint_q.
-        if (solver := SimulationManager._solver) is not None and not self.root_view.is_floating_base:
-            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+        if (
+            SimulationManager._notify_solvers()
+            and not self.root_view.is_floating_base
+            and not getattr(getattr(self.data, "_indexed_bindings", None), "writing", False)
+        ):
+            SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
         # Let the data class handle the invalidation of the pose related properties.
         if not skip_forward:
             self.data._reset_pose(env_ids=env_ids)
@@ -753,6 +759,8 @@ class Articulation(BaseArticulation):
         """
         env_mask = self._resolve_mask(env_mask, self._ALL_ENV_MASK)
         self.assert_shape_and_dtype_mask(root_pose, (env_mask,), wp.transformf, "root_pose")
+        if not self.root_view.is_floating_base:
+            SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
 
         wp.launch(
             shared_kernels.set_root_link_pose_to_sim_mask,
@@ -766,8 +774,12 @@ class Articulation(BaseArticulation):
             ],
             device=self.device,
         )
-        if (solver := SimulationManager._solver) is not None and not self.root_view.is_floating_base:
-            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+        if (
+            SimulationManager._notify_solvers()
+            and not self.root_view.is_floating_base
+            and not getattr(getattr(self.data, "_indexed_bindings", None), "writing", False)
+        ):
+            SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
         # Let the data class handle the invalidation of the pose related properties.
         if not skip_forward:
             self.data._reset_pose(env_mask=env_mask)
@@ -805,6 +817,8 @@ class Articulation(BaseArticulation):
         # resolve all indices
         env_ids = self._resolve_env_ids(env_ids)
         self.assert_shape_and_dtype(root_pose, (env_ids.shape[0],), wp.transformf, "root_pose")
+        if not self.root_view.is_floating_base:
+            SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
         # Warp kernels can ingest torch tensors directly, so we don't need to convert to warp arrays here.
         # Note: we are doing a single launch for faster performance. Prior versions would call
         # write_root_link_pose_to_sim after this.
@@ -822,8 +836,12 @@ class Articulation(BaseArticulation):
             ],
             device=self.device,
         )
-        if (solver := SimulationManager._solver) is not None and not self.root_view.is_floating_base:
-            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+        if (
+            SimulationManager._notify_solvers()
+            and not self.root_view.is_floating_base
+            and not getattr(getattr(self.data, "_indexed_bindings", None), "writing", False)
+        ):
+            SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
         # Let the data class handle the invalidation of the pose related properties.
         # The com pose was just written, so it must not be invalidated.
         if not skip_forward:
@@ -861,6 +879,8 @@ class Articulation(BaseArticulation):
         """
         env_mask = self._resolve_mask(env_mask, self._ALL_ENV_MASK)
         self.assert_shape_and_dtype_mask(root_pose, (env_mask,), wp.transformf, "root_pose")
+        if not self.root_view.is_floating_base:
+            SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
         wp.launch(
             shared_kernels.set_root_com_pose_to_sim_mask,
             dim=root_pose.shape[0],
@@ -875,8 +895,12 @@ class Articulation(BaseArticulation):
             ],
             device=self.device,
         )
-        if (solver := SimulationManager._solver) is not None and not self.root_view.is_floating_base:
-            solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+        if (
+            SimulationManager._notify_solvers()
+            and not self.root_view.is_floating_base
+            and not getattr(getattr(self.data, "_indexed_bindings", None), "writing", False)
+        ):
+            SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
         # Let the data class handle the invalidation of the pose related properties.
         # The com pose was just written, so it must not be invalidated.
         if not skip_forward:
@@ -3457,12 +3481,13 @@ class Articulation(BaseArticulation):
         self._clear_simulation_callbacks()
         root_prim_path_expr = _resolve_articulation_root_prim_path_expr(self.cfg)
         # -- articulation
-        self._root_view = SimulationManager.views[SimulationManager, root_prim_path_expr] = ArticulationView(
+        self._root_view = SimulationManager.views[SimulationManager, root_prim_path_expr] = create_articulation_view(
             SimulationManager.get_model(),
             re.compile(root_prim_path_expr),
             verbose=False,
             homogeneous=False,
             exclude_joint_types=[JointType.FREE, JointType.FIXED],
+            view_cls=ArticulationView,
         )
 
         # container for data access

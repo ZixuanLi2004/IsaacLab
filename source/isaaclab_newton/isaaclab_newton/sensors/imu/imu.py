@@ -58,7 +58,10 @@ class Imu(BaseImu):
 
         offset_xform = wp.transform(cfg.offset.pos, cfg.offset.rot)
         self._site_label: str = NewtonManager.cl_register_site(cfg.prim_path, offset_xform)
-        NewtonManager.request_extended_state_attribute("body_qdd")
+        if hasattr(NewtonManager, "request_observable"):
+            NewtonManager.request_observable("body_qdd")
+        else:
+            NewtonManager.request_extended_state_attribute("body_qdd")
 
         logger.info(f"IMU '{cfg.prim_path}': site registered (label='{self._site_label}')")
 
@@ -189,4 +192,7 @@ class Imu(BaseImu):
         # Re-register so a subsequent start_simulation picks them up.
         offset_xform = wp.transform(self.cfg.offset.pos, self.cfg.offset.rot)
         self._site_label = NewtonManager.cl_register_site(self.cfg.prim_path, offset_xform)
-        NewtonManager.request_extended_state_attribute("body_qdd")
+        if hasattr(NewtonManager, "request_observable"):
+            NewtonManager.request_observable("body_qdd")
+        else:
+            NewtonManager.request_extended_state_attribute("body_qdd")

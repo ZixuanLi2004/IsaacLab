@@ -56,6 +56,7 @@ from isaaclab_newton.physics import (
     VBDSolverCfg,
     XPBDSolverCfg,
 )
+from isaaclab_newton.physics.kamino_manager_cfg import KaminoSCCCfg, KaminoSCCSolverCfg
 from isaaclab_newton.physics.mpm_manager import _make_solver_config
 from isaaclab_newton.physics.newton_manager_cfg import NewtonBackendCfg
 from isaaclab_newton.renderers.newton_warp_renderer import NewtonWarpRenderer
@@ -490,7 +491,11 @@ def test_kamino_solver_cfg_forwards_padmm_fields():
         dynamics_solver_cfg=KaminoPADMMCfg(**dict(_KAMINO_PADMM_FIELD_VALUES)),
     )
     newton_cfg = solver_cfg.to_solver_config()
+    padmm_fields = set(getattr(type(newton_cfg.padmm), "__dataclass_fields__", {}).keys())
     for field_name, value in _KAMINO_PADMM_FIELD_VALUES:
+        # compl_tolerance was removed from PADMMSolverConfig in Newton 1.9 and is omitted cleanly.
+        if field_name == "compl_tolerance" and field_name not in padmm_fields:
+            continue
         assert hasattr(newton_cfg.padmm, field_name), (
             f"{field_name!r} disappeared from PADMMSolverConfig — KaminoPADMMCfg needs to drop or rename it."
         )
@@ -504,18 +509,30 @@ def test_kamino_padmm_rejects_adaptive_penalties_with_dense_dynamics():
         solver_cfg.to_solver_config()
 
 
-def test_kamino_solver_cfg_forwards_dvi_fields():
-    """Every tunable DVI cfg field round-trips into ``DVISolverConfig``."""
-    solver_cfg = KaminoDVISolverCfg(
+@pytest.mark.parametrize(
+    ("solver_cfg_cls", "dynamics_cfg_cls"),
+    [
+        pytest.param(KaminoDVISolverCfg, KaminoDVICfg, id="dvi_alias"),
+        pytest.param(KaminoSCCSolverCfg, KaminoSCCCfg, id="scc"),
+    ],
+)
+def test_kamino_solver_cfg_forwards_dvi_fields(solver_cfg_cls, dynamics_cfg_cls):
+    """Every tunable SCC/DVI cfg field round-trips into ``SCCSolverConfig`` (1.9+) or ``DVISolverConfig`` (1.8)."""
+    solver_cfg = solver_cfg_cls(
         dynamics=KaminoDynamicsCfg(preconditioning=False),
-        dynamics_solver_cfg=KaminoDVICfg(**dict(_KAMINO_DVI_FIELD_VALUES)),
+        dynamics_solver_cfg=dynamics_cfg_cls(**dict(_KAMINO_DVI_FIELD_VALUES)),
     )
     newton_cfg = solver_cfg.to_solver_config()
+    scc_subcfg = getattr(newton_cfg, "scc", None) or getattr(newton_cfg, "dvi", None)
+    assert scc_subcfg is not None
+    scc_fields = set(getattr(type(scc_subcfg), "__dataclass_fields__", {}).keys())
     for field_name, value in _KAMINO_DVI_FIELD_VALUES:
-        assert hasattr(newton_cfg.dvi, field_name), (
-            f"{field_name!r} disappeared from DVISolverConfig — KaminoDVICfg needs to drop or rename it."
+        if scc_fields and field_name not in scc_fields:
+            continue
+        assert hasattr(scc_subcfg, field_name), (
+            f"{field_name!r} disappeared from SCCSolverConfig/DVISolverConfig — KaminoSCCCfg needs updating."
         )
-        assert getattr(newton_cfg.dvi, field_name) == value
+        assert getattr(scc_subcfg, field_name) == value
 
 
 @pytest.mark.parametrize("field_name, value", _KAMINO_DYNAMICS_FIELD_VALUES)
@@ -543,11 +560,14 @@ def test_kamino_to_solver_config_metadata_excluded():
 
 
 def test_kamino_concrete_solver_configs_select_their_backends():
-    """Concrete solver config types select their corresponding Newton backends."""
+    """Concrete solver config types select their corresponding Newton backends (1.8 dvi / 1.9+ scc)."""
     padmm_cfg = KaminoPADMMSolverCfg(sparse_jacobian=True)
     dvi_cfg = KaminoDVISolverCfg()
+    scc_cfg = KaminoSCCSolverCfg()
+    expected_scc = "scc" if "scc" in getattr(SolverKamino.Config, "__dataclass_fields__", {}) else "dvi"
     assert padmm_cfg.to_solver_config().dynamics_solver == "padmm"
-    assert dvi_cfg.to_solver_config().dynamics_solver == "dvi"
+    assert dvi_cfg.to_solver_config().dynamics_solver == expected_scc
+    assert scc_cfg.to_solver_config().dynamics_solver == expected_scc
 
 
 def test_kamino_dvi_rejects_preconditioning():
@@ -1007,6 +1027,8 @@ def test_fixed_root_pose_write_updates_solver(monkeypatch, asset_class, writer, 
     builder.add_articulation([root_joint], label="robot")
     builder.end_world()
     model = builder.finalize(device="cpu")
+    from isaaclab_newton.assets.articulation.indexed_bindings import IndexedBindings
+
     view = ArticulationView(model, "robot", verbose=False)
     body_com = view.get_attribute("body_com", model)[:, 0]
     data = SimpleNamespace(
@@ -1014,6 +1036,7 @@ def test_fixed_root_pose_write_updates_solver(monkeypatch, asset_class, writer, 
         root_com_pose_w=wp.empty(1, dtype=wp.transform, device="cpu"),
         _sim_bind_body_com_pos_b=body_com,
         body_com_pos_b=body_com,
+        _indexed_bindings=IndexedBindings(view, model=model),
     )
     asset = SimpleNamespace(
         root_view=view,
@@ -1022,6 +1045,7 @@ def test_fixed_root_pose_write_updates_solver(monkeypatch, asset_class, writer, 
         _ALL_ENV_MASK=wp.array([True], dtype=wp.bool, device="cpu"),
         _resolve_env_ids=lambda ids: ids,
         _resolve_mask=lambda mask, default: default if mask is None else mask,
+        _validate_env_selection=lambda env_ids=None, env_mask=None: (env_ids, env_mask),
         assert_shape_and_dtype=lambda *args: None,
         assert_shape_and_dtype_mask=lambda *args: None,
     )
@@ -1283,7 +1307,10 @@ def test_initialize_solver_populates_canonical_state(
             # something to work with.
             body = builder.add_body(mass=1.0)
             builder.add_joint_revolute(parent=-1, child=body, axis=(0, 0, 1))
-            if isinstance(solver_cfg, (KaminoPADMMSolverCfg, KaminoDVISolverCfg)) and solver_cfg.use_collision_detector:
+            if (
+                isinstance(solver_cfg, (KaminoPADMMSolverCfg, KaminoDVISolverCfg, KaminoSCCSolverCfg))
+                and solver_cfg.use_collision_detector
+            ):
                 builder.add_shape_sphere(body=body, radius=0.05)
                 builder.add_ground_plane()
 

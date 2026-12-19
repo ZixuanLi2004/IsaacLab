@@ -3,12 +3,14 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Newton Warp renderer for tiled camera rendering."""
+"""Newton Warp renderer for camera rendering via ``newton.sensors.SensorCamera``."""
 
 from __future__ import annotations
 
 import logging
+import re
 import warnings
+import weakref
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -35,16 +37,86 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_ENV_INDEX_RE = re.compile(r"/env_(\d+)(?:/|$)")
+
+
+def _sensor_model(sensor: Any) -> Any:
+    """Resolve the Newton ``Model`` owned by a ``SensorCamera`` or test double."""
+    model = getattr(sensor, "model", None)
+    if model is not None:
+        return model
+    context = getattr(sensor, "_render_context", None)
+    if context is not None:
+        return getattr(context, "model", None)
+    return None
+
+
+def _sensor_device(sensor: Any) -> Any:
+    """Resolve the Warp device for a ``SensorCamera`` or test double."""
+    device = getattr(sensor, "device", None)
+    if device is not None:
+        return device
+    model = _sensor_model(sensor)
+    if model is not None:
+        return getattr(model, "device", None)
+    return None
+
+
+def _ensure_sensor_graph_ready(sensor: Any) -> None:
+    """Pre-allocate lazily created device buffers outside CUDA graph capture.
+
+    Newton 1.8's ``SensorCamera`` render context lazily allocates its ambient
+    lighting buffer (and fallback empty triangle-color array) on first render.
+    Materializing them eagerly here prevents host-to-device allocations from
+    occurring inside a first-frame ``wp.ScopedCapture`` block on 1.8 while
+    remaining a safe no-op on Newton 1.9 where they are initialized up front.
+    """
+    context = getattr(sensor, "_render_context", None)
+    if context is None:
+        return
+    for getter_name in ("_get_ambient_lighting", "_get_triangle_colors"):
+        getter = getattr(context, getter_name, None)
+        if callable(getter):
+            getter()
+
+
+def _resolve_world_indices(spec: Any, view_count: int, world_count: int, device: Any) -> wp.array | None:
+    """Build per-view ``world_indices`` when views do not map 1:1 to ``range(view_count)``."""
+    explicit = getattr(spec, "world_indices", None)
+    if explicit is not None:
+        if isinstance(explicit, wp.array):
+            return explicit
+        return wp.array(np.asarray(explicit, dtype=np.int32), dtype=wp.int32, device=device)
+
+    prim_paths = getattr(spec, "camera_prim_paths", None)
+    if prim_paths and len(prim_paths) == view_count:
+        parsed_worlds: list[int] = []
+        for path in prim_paths:
+            match = _ENV_INDEX_RE.search(str(path))
+            if match is None:
+                parsed_worlds = []
+                break
+            parsed_worlds.append(int(match.group(1)))
+        if len(parsed_worlds) == view_count and all(0 <= w < world_count for w in parsed_worlds):
+            if parsed_worlds == list(range(view_count)):
+                return None
+            return wp.array(np.asarray(parsed_worlds, dtype=np.int32), dtype=wp.int32, device=device)
+
+    if view_count > world_count and world_count == 1:
+        return wp.zeros(view_count, dtype=wp.int32, device=device)
+
+    return None
+
 
 @wp.kernel(enable_backward=False)
 def _fill_hdr_background(
-    image: wp.array4d(dtype=wp.vec3f),
-    shape_ids: wp.array4d(dtype=wp.uint32),
+    image: wp.array3d(dtype=wp.vec3f),
+    shape_ids: wp.array3d(dtype=wp.uint32),
     color: wp.vec3f,
 ):
-    world, camera, row, col = wp.tid()
-    if shape_ids[world, camera, row, col] == wp.uint32(0xFFFFFFFF):
-        image[world, camera, row, col] = color
+    view, row, col = wp.tid()
+    if shape_ids[view, row, col] == wp.uint32(0xFFFFFFFF):
+        image[view, row, col] = color
 
 
 @wp.kernel(enable_backward=False)
@@ -65,8 +137,8 @@ def _update_camera_rays(intrinsics: wp.array(dtype=wp.mat33f), rays: wp.array4d(
         -(float(y) + 0.5 - matrix[1, 2]) / matrix[1, 1],
         -1.0,
     )
-    rays[0, y, x, 0] = wp.vec3f(0.0)
-    rays[0, y, x, 1] = wp.normalize(direction)
+    rays[y, x, 0, 0] = wp.vec3f(0.0)
+    rays[y, x, 0, 1] = wp.normalize(direction)
 
 
 _PPISP_IMPORT_ERROR_MESSAGE = (
@@ -90,7 +162,7 @@ class RenderData:
 
     # Maps each supported RenderBufferKind to (CameraOutputs field name, Newton warp dtype).
     # Newton reinterprets the allocated buffer memory: e.g. RGBA is allocated as (N,H,W,4) uint8
-    # but the Newton sensor API consumes it as (world_count,1,H,W) uint32 (same bytes, packed view).
+    # but the Newton SensorCamera API consumes it as (view_count,H,W) uint32 (same bytes, packed view).
     #
     # The depth family (``distance_to_camera`` / ``distance_to_image_plane`` / ``depth``) is handled
     # separately in :meth:`set_outputs` because the two planar-depth names share one native output.
@@ -121,19 +193,19 @@ class RenderData:
 
     @dataclass
     class CameraOutputs:
-        color_image: wp.array(dtype=wp.uint32, ndim=4) = None
-        hdr_color_image: wp.array(dtype=wp.vec3f, ndim=4) = None
-        albedo_image: wp.array(dtype=wp.uint32, ndim=4) = None
+        color_image: wp.array(dtype=wp.uint32, ndim=3) = None
+        hdr_color_image: wp.array(dtype=wp.vec3f, ndim=3) = None
+        albedo_image: wp.array(dtype=wp.uint32, ndim=3) = None
         # Native ray-hit distance and planar depth, bound directly to the requested outputs.
-        depth_image: wp.array(dtype=wp.float32, ndim=4) = None
-        forward_depth_image: wp.array(dtype=wp.float32, ndim=4) = None
-        normals_image: wp.array(dtype=wp.vec3f, ndim=4) = None
+        depth_image: wp.array(dtype=wp.float32, ndim=3) = None
+        forward_depth_image: wp.array(dtype=wp.float32, ndim=3) = None
+        normals_image: wp.array(dtype=wp.vec3f, ndim=3) = None
         # Buffer Newton fills with the per-pixel shape index; the source for all segmentation outputs.
-        shape_index_image: wp.array(dtype=wp.uint32, ndim=4) = None
+        shape_index_image: wp.array(dtype=wp.uint32, ndim=3) = None
 
     def __init__(
         self,
-        newton_sensor: newton.sensors.SensorTiledCamera,
+        newton_sensor: newton.sensors.SensorCamera,
         spec: CameraRenderSpec,
         seg_mapper: NewtonSegmentationMapper | None = None,
         renderer_cfg: NewtonWarpRendererCfg | None = None,
@@ -143,19 +215,30 @@ class RenderData:
         self._seg_mapper = seg_mapper
         self._renderer_cfg = renderer_cfg
 
+        model = _sensor_model(newton_sensor)
+        device = _sensor_device(newton_sensor)
+        world_count = int(model.world_count)
+        spec_view_count = getattr(spec, "view_count", None)
+        self.view_count: int = int(spec_view_count) if spec_view_count is not None else world_count
         self.num_cameras = 1
 
         self.camera_rays: wp.array(dtype=wp.vec3f, ndim=4) = None
-        self.camera_transforms: wp.array(dtype=wp.transformf, ndim=2) = None
-        self._intrinsic_status = wp.zeros(1, dtype=wp.int32, device=newton_sensor.model.device)
+        self.camera_transforms: wp.array(dtype=wp.transformf, ndim=1) = None
+        self.world_indices: wp.array(dtype=wp.int32, ndim=1) | None = _resolve_world_indices(
+            spec, self.view_count, world_count, device
+        )
+        self._intrinsic_status = wp.zeros(1, dtype=wp.int32, device=device)
         self.graph = None
         self.outputs = RenderData.CameraOutputs()
         # Requested depth-family destination views keyed by data-type name. Each view aliases the
-        # caller's output buffer as ``(world_count, 1, H, W)`` float32.
+        # caller's output buffer as ``(view_count, H, W)`` float32 (plus a 4D alias for 4D kernels).
         self._depth_dests: dict[str, wp.array] = {}
-        # Requested segmentation outputs keyed by data-type name -> (destination view, mapping). Each view
-        # aliases the caller's output buffer as ``(world_count, 1, H, W)`` uint32.
+        self._depth_dests_4d: dict[str, wp.array] = {}
+        # Requested segmentation outputs keyed by data-type name -> (destination view, mapping).
+        # 4D aliases are retained for ``NewtonSegmentationMapping.convert_shape_index_to_output``.
         self._seg_dests: dict[str, tuple[wp.array, NewtonSegmentationMapping]] = {}
+        self._seg_dests_4d: dict[str, tuple[wp.array, NewtonSegmentationMapping]] = {}
+        self._shape_index_image_4d: wp.array | None = None
         self.width = spec.cfg.width
         self.height = spec.cfg.height
         # Camera clipping planes [m] from ``spawn.clipping_range`` (``[0]`` near, ``[1]`` far).
@@ -166,7 +249,7 @@ class RenderData:
         self.near_clip: float | None = float(clipping_range[0]) if clipping_range is not None else None
         self.far_clip: float | None = float(clipping_range[1]) if clipping_range is not None else None
 
-        # ABGR clear color packed as uint32 — Newton's SensorTiledCamera reads the low byte as R,
+        # ABGR clear color packed as uint32 — Newton's SensorCamera reads the low byte as R,
         # next as G, next as B, high byte as A (little-endian RGBA in memory). Default is 93% gray
         # (0xFFEEEEEE), matching the RTX renderer background and improving visibility of dark objects.
         background_color = spec.cfg.background_color
@@ -207,7 +290,7 @@ class RenderData:
         caller's ``rgba`` output."""
 
     def _view(self, proxy: ProxyArray, dtype: type, shape: tuple[int, ...]) -> wp.array:
-        """Alias the caller's output buffer as a ``(world_count, 1, H, W)`` warp array of ``dtype``.
+        """Alias the caller's output buffer as a ``(view_count, H, W)`` (or 4D) warp array of ``dtype``.
 
         Newton reinterprets the backing memory in place (no copy), so the sensor writes directly
         into the camera's output buffer.
@@ -216,9 +299,14 @@ class RenderData:
         return wp.array(ptr=wp_arr.ptr, dtype=dtype, shape=shape, device=wp_arr.device, copy=False)
 
     def set_outputs(self, output_data: dict[str, ProxyArray]):
-        shape = (self.newton_sensor.model.world_count, self.num_cameras, self.height, self.width)
+        device = _sensor_device(self.newton_sensor)
+        shape = (self.view_count, self.height, self.width)
+        shape_4d = (self.view_count, 1, self.height, self.width)
         self._depth_dests = {}
+        self._depth_dests_4d = {}
         self._seg_dests = {}
+        self._seg_dests_4d = {}
+        self._shape_index_image_4d = None
         self.outputs.shape_index_image = None
         self.outputs.depth_image = None
         self.outputs.forward_depth_image = None
@@ -227,6 +315,7 @@ class RenderData:
             if output_name == self._RAY_DEPTH_KIND or output_name in self._PLANE_DEPTH_KINDS:
                 dest = self._view(proxy, wp.float32, shape)
                 self._depth_dests[output_name] = dest
+                self._depth_dests_4d[output_name] = self._view(proxy, wp.float32, shape_4d)
                 if output_name == self._RAY_DEPTH_KIND:
                     self.outputs.depth_image = dest
                 elif self.outputs.forward_depth_image is None:
@@ -249,8 +338,11 @@ class RenderData:
                         "Ensure the camera's data_types includes the segmentation output."
                     )
                 seg_mapping = self._seg_mapper.get_mapping(output_name, colorize)
-                dest = self._view(proxy, wp.uint32 if colorize else wp.int32, shape)
+                seg_dtype = wp.uint32 if colorize else wp.int32
+                dest = self._view(proxy, seg_dtype, shape)
+                dest_4d = self._view(proxy, seg_dtype, shape_4d)
                 self._seg_dests[output_name] = (dest, seg_mapping)
+                self._seg_dests_4d[output_name] = (dest_4d, seg_mapping)
                 continue
             mapping = self._OUTPUT_MAP.get(output_name)
             if mapping is None:
@@ -262,7 +354,8 @@ class RenderData:
         # Allocate the shape-index buffer Newton fills when any segmentation output is requested; all
         # requested segmentation outputs are remapped from this single buffer in :meth:`_convert_segmentation`.
         if self._seg_dests:
-            self.outputs.shape_index_image = wp.zeros(shape, dtype=wp.uint32, device=self.newton_sensor.model.device)
+            self.outputs.shape_index_image = wp.zeros(shape, dtype=wp.uint32, device=device)
+            self._shape_index_image_4d = self.outputs.shape_index_image.reshape(shape_4d)
         # When PPISP is composed but the user did not request the raw HDR AOV,
         # allocate an internal HDR scratch buffer and route a vec3f-shaped view
         # of it as the Newton sensor's ``hdr_color_image`` so the renderer
@@ -270,7 +363,7 @@ class RenderData:
         if self.ppisp_pipeline is not None and self.outputs.hdr_color_image is None:
             ref_proxy = next(iter(output_data.values()))
             self._hdr_scratch_wp = wp.zeros(
-                (self.newton_sensor.model.world_count, self.height, self.width, 3),
+                (self.view_count, self.height, self.width, 3),
                 dtype=wp.float32,
                 device=ref_proxy.device,
             )
@@ -287,7 +380,8 @@ class RenderData:
             and self._hdr_background_color is not None
             and self.outputs.shape_index_image is None
         ):
-            self.outputs.shape_index_image = wp.zeros(shape, dtype=wp.uint32, device=self.newton_sensor.model.device)
+            self.outputs.shape_index_image = wp.zeros(shape, dtype=wp.uint32, device=device)
+            self._shape_index_image_4d = self.outputs.shape_index_image.reshape(shape_4d)
         # Bind the two warp arrays the per-frame PPISP dispatch needs.
         if self.ppisp_pipeline is not None:
             if str(RenderBufferKind.RGBA) not in output_data:
@@ -323,10 +417,10 @@ class RenderData:
         :class:`~isaaclab_newton.renderers.segmentation.NewtonSegmentationMapping`.
         No-op when no segmentation output was requested.
         """
-        if self.outputs.shape_index_image is None:
+        if self._shape_index_image_4d is None:
             return
-        for dest, seg_mapping in self._seg_dests.values():
-            seg_mapping.convert_shape_index_to_output(self.outputs.shape_index_image, dest)
+        for dest_4d, seg_mapping in self._seg_dests_4d.values():
+            seg_mapping.convert_shape_index_to_output(self._shape_index_image_4d, dest_4d)
 
     def segmentation_info(self) -> dict[str, dict]:
         """Per-output ``idToLabels`` / ``idToSemantics`` info for the requested segmentation outputs."""
@@ -350,23 +444,24 @@ class RenderData:
         """
         if behavior != "max" or self.far_clip is None:
             return
-        for dest in self._depth_dests.values():
-            replace_background_depth_wp(dest, self.far_clip, device=dest.device)
+        for dest_4d in self._depth_dests_4d.values():
+            replace_background_depth_wp(dest_4d, self.far_clip, device=dest_4d.device)
 
     def update(self, positions: ProxyArray, orientations: ProxyArray, intrinsics: ProxyArray):
         # Buffers are persistent: the sensor manager graph captures the render
         # launch against `camera_transforms`, so it must be updated in place.
+        device = _sensor_device(self.newton_sensor)
         if self.camera_transforms is None:
             self.camera_transforms = wp.empty(
-                (1, self.newton_sensor.model.world_count),
+                (self.view_count,),
                 dtype=wp.transformf,
-                device=self.newton_sensor.model.device,
+                device=device,
             )
         wp.launch(
             RenderData._update_transforms,
-            self.newton_sensor.model.world_count,
+            self.view_count,
             [positions, orientations, self.camera_transforms],
-            device=self.newton_sensor.model.device,
+            device=device,
         )
 
         if self.camera_rays is None:
@@ -374,31 +469,32 @@ class RenderData:
                 self.camera_rays = self._build_distortion_rays()
             else:
                 self.camera_rays = wp.empty(
-                    (1, self.height, self.width, 2), dtype=wp.vec3f, device=self.newton_sensor.model.device
+                    (self.height, self.width, 1, 2), dtype=wp.vec3f, device=device
                 )
                 wp.launch(
                     _update_camera_rays,
                     (self.height, self.width),
                     [intrinsics.warp, self.camera_rays],
-                    device=self.newton_sensor.model.device,
+                    device=device,
                 )
 
     def _build_distortion_rays(self) -> wp.array(dtype=wp.vec3f, ndim=4):
-        """Build the ``(1, H, W, 2)`` camera-space ray field for an OpenCV lens-distortion camera.
+        """Build the ``(H, W, 1, 2)`` camera-space ray field for an OpenCV lens-distortion camera.
 
-        Uses Newton's native OpenCV pinhole and fisheye ray helpers. Both paths honor calibrated
-        ``fx/fy/cx/cy`` (non-square, off-center) intrinsics. When
+        Uses Newton's native OpenCV pinhole and fisheye ray helpers on ``SensorCamera``. Both paths
+        honor calibrated ``fx/fy/cx/cy`` (non-square, off-center) intrinsics. When
         :attr:`OpenCvDistortionCfg.apply_lens_distortion` is ``False``, the coefficients are treated
         as zero while the calibrated intrinsics remain active, matching the RTX/OVRTX behavior.
         """
         cfg = self._distortion
         image_width, image_height = float(cfg.image_size[0]), float(cfg.image_size[1])
+        device = _sensor_device(self.newton_sensor)
 
         def _coefficient(value: float) -> float:
             return float(value) if cfg.apply_lens_distortion else 0.0
 
         if cfg.model == "opencvFisheye":
-            return self.newton_sensor.utils.compute_camera_rays_fisheye_opencv(
+            return newton.sensors.SensorCamera.compute_camera_rays_fisheye_opencv(
                 self.width,
                 self.height,
                 float(cfg.fx),
@@ -412,9 +508,10 @@ class RenderData:
                 k3=_coefficient(cfg.k3),
                 k4=_coefficient(cfg.k4),
                 max_fov=cfg.max_fov,
+                device=device,
             )
 
-        return self.newton_sensor.utils.compute_camera_rays_pinhole_opencv(
+        return newton.sensors.SensorCamera.compute_camera_rays_pinhole_opencv(
             self.width,
             self.height,
             float(cfg.fx),
@@ -435,60 +532,70 @@ class RenderData:
             s2=_coefficient(cfg.s2),
             s3=_coefficient(cfg.s3),
             s4=_coefficient(cfg.s4),
+            device=device,
         )
 
     @wp.kernel
     def _update_transforms(
         positions: wp.array(dtype=wp.vec3f),
         orientations: wp.array(dtype=wp.quatf),
-        output: wp.array(dtype=wp.transformf, ndim=2),
+        output: wp.array(dtype=wp.transformf, ndim=1),
     ):
         tid = wp.tid()
         # Convert world camera axes (+X forward, +Z up) to OpenGL (-Z forward, +Y up).
         orientation = orientations[tid] * wp.quatf(0.5, -0.5, -0.5, 0.5)
-        output[0, tid] = wp.transformf(positions[tid], orientation)
+        output[tid] = wp.transformf(positions[tid], orientation)
 
 
 class _DynamicTriangleGeometry:
     """Own render-only triangle buffers without modifying the physics model.
 
-    Newton 1.6 exposes triangle buffers on RenderContext but not its sensor.
-    Keep that version-dependent access here, verify it before use, and restore
-    the original sensor on close. Dynamic triangles use native flat normals and
-    synthetic shape IDs; they do not acquire MDL materials or instance labels.
+    ``SensorCamera`` exposes triangle buffers on its internal ``RenderContext``
+    rather than its public sensor surface. Keep that version-dependent access
+    isolated here, verify it before use, and restore the original context state
+    on close. Dynamic triangles use native flat normals and synthetic shape IDs;
+    they do not acquire MDL materials or instance labels.
     """
 
     def __init__(self, sensor):
-        context = getattr(sensor, "_SensorTiledCamera__render_context", None)
+        context = getattr(sensor, "_render_context", None)
+        model = _sensor_model(sensor)
         required = (
-            "triangle_points",
-            "triangle_indices",
-            "particle_world",
+            "_triangle_points",
+            "_triangle_indices",
+            "_triangle_groups",
+            "_triangle_mesh",
+            "_triangle_mesh_group_roots",
+            "_topology_particle_mask",
+            "_set_triangle_points",
+            "_set_triangle_indices",
             "_sync_triangle_mesh",
-            "triangle_mesh_group_roots",
-            "_RenderContext__topology_particle_mask",
         )
-        if context is None or any(not hasattr(context, name) for name in required):
-            raise RuntimeError("This Newton SensorTiledCamera lacks the supported dynamic triangle interface.")
-        self.sensor, self.context = sensor, context
-        self._original_sync = sensor.sync_transforms
-        self._original_mask = context._RenderContext__topology_particle_mask
+        if model is None or context is None or any(not hasattr(context, name) for name in required):
+            raise RuntimeError("This Newton SensorCamera lacks the supported dynamic triangle interface.")
+        self.sensor, self.context, self.model = sensor, context, model
+        self._original_mask = context._topology_particle_mask
+        self._original_triangle_points = context._triangle_points
+        self._original_triangle_indices = context._triangle_indices
+        self._original_triangle_groups = context._triangle_groups
+        self._original_triangle_particle_count = getattr(context, "_triangle_particle_count", 0)
         self._native_indices = (
-            sensor.model.tri_indices.numpy().reshape(-1).copy()
-            if sensor.model.tri_indices is not None
+            model.tri_indices.numpy().reshape(-1).copy()
+            if model.tri_indices is not None
             else np.empty(0, np.int32)
         )
+        self._original_native_index_count = len(self._native_indices)
         self._native_worlds = (
-            sensor.model.particle_world.numpy().copy()
-            if sensor.model.particle_world is not None
+            model.particle_world.numpy().copy()
+            if model.particle_world is not None
             else np.empty(0, np.int32)
         )
         self._native_count = len(self._native_worlds)
-        self._points = self._indices = self._worlds = None
+        self._points = self._indices = self._worlds = self._triangle_groups = None
+        self._topology_dirty = False
         self.revision = -1
         self._paths = None
         self._world_ids = None
-        sensor.sync_transforms = self.sync
 
     def publish(self, geometry, revision, hidden_particle_ranges=()):
         """Accept validated world-space triangles for one complete revision."""
@@ -524,7 +631,7 @@ class _DynamicTriangleGeometry:
                 or (triangles.size and (triangles.min() < 0 or triangles.max() >= len(vertices)))
                 or not isinstance(world, int)
                 or isinstance(world, bool)
-                or not 0 <= world < self.sensor.model.world_count
+                or not 0 <= world < self.model.world_count
             ):
                 raise ValueError(f"Invalid dynamic triangle geometry: {path}")
             normals = mesh.get("normals")
@@ -549,53 +656,73 @@ class _DynamicTriangleGeometry:
             ):
                 raise ValueError("Hidden particle range exceeds the original physics particles.")
             mask[start : start + count] = True
-        device = self.sensor.model.device
+        device = self.model.device
         new_points = wp.empty(offset, dtype=wp.vec3f, device=device)
         if points and sum(map(len, points)):
             surface_points = wp.array(np.concatenate(points), dtype=wp.vec3f, device=device)
             wp.copy(new_points, surface_points, dest_offset=self._native_count)
+        indices_np = np.concatenate(indices).astype(np.int32, copy=False)
+        worlds_np = np.concatenate(worlds).astype(np.int32, copy=False)
         self._points = new_points
-        self._indices = wp.array(np.concatenate(indices), dtype=wp.int32, device=device)
-        self._worlds = wp.array(np.concatenate(worlds), dtype=wp.int32, device=device)
-        self.context._RenderContext__topology_particle_mask = wp.array(mask, dtype=wp.bool, device=device)
+        self._indices = wp.array(indices_np, dtype=wp.int32, device=device)
+        self._worlds = wp.array(worlds_np, dtype=wp.int32, device=device)
+        if indices_np.size:
+            face_worlds = worlds_np[indices_np.reshape(-1, 3)[:, 0]]
+            face_groups = np.where(face_worlds < 0, self.model.world_count, face_worlds).astype(np.int32)
+            self._triangle_groups = wp.array(face_groups, dtype=wp.int32, device=device)
+        else:
+            self._triangle_groups = None
+        if self._native_count > 0 or self._original_mask is not None:
+            self.context._topology_particle_mask = wp.array(mask, dtype=wp.bool, device=device)
+        self._topology_dirty = True
         self._paths, self._world_ids, self.revision = paths, world_ids, revision
 
     def sync(self, state):
         """Refresh only render buffers; source particle positions stay untouched."""
         if self._points is None:
-            self._original_sync(state)
+            self.sensor.sync_deformable_meshes(state)
             return
-        if self._native_count:
+        if self._native_count and state.particle_q is not None:
             wp.copy(self._points, state.particle_q, count=self._native_count)
         context = self.context
         if self._indices.shape[0]:
-            context.triangle_points = self._points
-            context.triangle_indices = self._indices
-            context.particle_world = self._worlds
+            context._triangle_groups = self._triangle_groups
+            if len(self._native_indices) != self._original_native_index_count:
+                context._triangle_particle_count = 0
+            else:
+                context._triangle_particle_count = self._original_triangle_particle_count
+            if self._topology_dirty:
+                context._triangle_mesh = None
+                self._topology_dirty = False
+            context._set_triangle_points(self._points)
+            context._set_triangle_indices(self._indices)
             context._sync_triangle_mesh()
         else:
             # Empty extraction must remove the preceding surface, including BVH
             # roots. Keep native particle rendering and its visibility mask.
-            context._RenderContext__triangle_points = None
-            context._RenderContext__triangle_indices = None
-            context.triangle_mesh = None
-            context.triangle_mesh_group_roots.fill_(-1)
+            context._triangle_points = None
+            context._triangle_indices = None
+            context._triangle_groups = None
+            context._triangle_mesh = None
+            context._triangle_mesh_group_roots.fill_(-1)
+            self._topology_dirty = False
 
     def close(self):
         if self.sensor is None:
             return
-        sensor, context = self.sensor, self.context
-        sensor.sync_transforms = self._original_sync
-        context._RenderContext__topology_particle_mask = self._original_mask
-        context._RenderContext__triangle_points = sensor.model.particle_q if len(self._native_indices) else None
-        context._RenderContext__triangle_indices = (
-            sensor.model.tri_indices.flatten() if len(self._native_indices) else None
-        )
-        context.particle_world = sensor.model.particle_world
-        context.triangle_mesh = None
-        context.triangle_mesh_group_roots.fill_(-1)
-        self.sensor = self.context = self._original_sync = None
-        self._points = self._indices = self._worlds = self._original_mask = None
+        context = self.context
+        context._topology_particle_mask = self._original_mask
+        context._triangle_points = self._original_triangle_points
+        context._triangle_indices = self._original_triangle_indices
+        context._triangle_groups = self._original_triangle_groups
+        if hasattr(context, "_triangle_particle_count"):
+            context._triangle_particle_count = self._original_triangle_particle_count
+        context._triangle_mesh = None
+        context._triangle_mesh_group_roots.fill_(-1)
+        self.sensor = self.context = self.model = None
+        self._points = self._indices = self._worlds = self._triangle_groups = None
+        self._original_mask = self._original_triangle_points = self._original_triangle_indices = None
+        self._original_triangle_groups = None
 
 
 class _ClothVisualGeometry:
@@ -607,20 +734,20 @@ class _ClothVisualGeometry:
     untouched. Existing rigid shapes share their immutable source geometry.
     """
 
-    def __init__(self, sensor, geometry, materials, native_ranges):
-        context = getattr(sensor, "_SensorTiledCamera__render_context", None)
-        if context is None or not hasattr(context, "init_from_model"):
-            raise RuntimeError("Newton sensor lacks the supported visual-mesh interface.")
-        self.sensor, self.context = sensor, context
-        self.original = sensor.model
-        self._original_mask = context._RenderContext__topology_particle_mask
+    def __init__(self, sensor, geometry, materials, native_ranges, *, sensor_factory=None):
+        context = getattr(sensor, "_render_context", None)
+        source = _sensor_model(sensor)
+        if source is None or context is None or not hasattr(context, "_topology_particle_mask"):
+            raise RuntimeError("Newton SensorCamera lacks the supported visual-mesh interface.")
+        self._previous_sensor = sensor
+        self.original = source
+        self._original_mask = context._topology_particle_mask
         self._paths = tuple(sorted(geometry))
         if set(materials) != set(self._paths):
             raise ValueError("Cloth visual materials do not cover the exact native geometry paths.")
         self.revision = -1
         self.meshes, self.node_indices, self._topology = {}, {}, {}
         self._world_ids = {path: geometry[path]["world_id"] for path in self._paths}
-        source = self.original
         # This object has no solver, control, joints or new physics state.
         # Native particle arrays/BVH are read-only references for other visuals.
         view = newton.Model(device=source.device)
@@ -654,6 +781,9 @@ class _ClothVisualGeometry:
                 "shape_world",
             )
         }
+        has_shape_opacity = getattr(source, "shape_opacity", None) is not None
+        if has_shape_opacity:
+            extra["shape_opacity"] = []
         particle_mask = (
             self._original_mask.numpy().copy()
             if self._original_mask is not None
@@ -698,6 +828,9 @@ class _ClothVisualGeometry:
                 shape_flags=int(newton.ShapeFlags.VISIBLE) if material.get("visible", True) else 0,
                 shape_world=world,
             )
+            if has_shape_opacity:
+                opacity = getattr(mesh, "opacity", None)
+                values["shape_opacity"] = 1.0 if opacity is None else float(opacity)
             for name, value in values.items():
                 extra[name].append(value)
             if path in native_ranges:
@@ -715,6 +848,7 @@ class _ClothVisualGeometry:
             shape_color=wp.vec3f,
             shape_flags=wp.int32,
             shape_world=wp.int32,
+            shape_opacity=wp.float32,
         )
         for name, values in extra.items():
             suffix = np.asarray(values)
@@ -726,25 +860,50 @@ class _ClothVisualGeometry:
             if source.tri_indices is not None
             else np.empty((0, 3), dtype=np.int32)
         )
+        keep_mask = None
         if len(native_triangles):
             selected = replace_nodes[native_triangles]
             if np.any(np.any(selected, axis=1) != np.all(selected, axis=1)):
                 raise ValueError("Native cloth triangles span different geometry owners.")
-            native_triangles = native_triangles[~np.all(selected, axis=1)]
+            keep_mask = ~np.all(selected, axis=1)
+            native_triangles = native_triangles[keep_mask]
         view.tri_indices = wp.array(native_triangles, dtype=wp.int32, device=source.device)
+        view.tri_count = int(len(native_triangles))
+        source_tri_color = getattr(source, "tri_color", None)
+        if source_tri_color is not None and keep_mask is not None and source_tri_color.shape[0] == len(keep_mask):
+            view.tri_color = wp.array(source_tri_color.numpy()[keep_mask], dtype=wp.vec3f, device=source.device)
         self.model = view
-        # Context owns material/texture tables. If initialization fails, restore
-        # the old sensor immediately; no partially rebound renderer is exposed.
-        try:
-            context.init_from_model(view)
-            context._RenderContext__topology_particle_mask = wp.array(
+        # Build a dedicated SensorCamera bound to ``view``; if construction fails,
+        # the original sensor remains untouched so no partially rebound renderer is exposed.
+        if sensor_factory is not None:
+            new_sensor = sensor_factory(view)
+        else:
+            new_sensor = newton.sensors.SensorCamera(
+                view,
+                default_clear_data=getattr(sensor, "default_clear_data", None),
+                default_render_config=getattr(sensor, "default_render_config", None),
+            )
+            new_context = new_sensor._render_context
+            for attr in (
+                "_lights_active",
+                "_lights_type",
+                "_lights_cast_shadow",
+                "_lights_position",
+                "_lights_orientation",
+                "_lights_color",
+            ):
+                if hasattr(context, attr) and hasattr(new_context, attr):
+                    setattr(new_context, attr, getattr(context, attr))
+            if hasattr(context, "_ambient_sky_color") and hasattr(context, "_ambient_ground_color"):
+                new_sensor.set_ambient_light(context._ambient_sky_color, context._ambient_ground_color)
+            _ensure_sensor_graph_ready(new_sensor)
+        new_context = new_sensor._render_context
+        if source.particle_count > 0 or self._original_mask is not None:
+            new_context._topology_particle_mask = wp.array(
                 particle_mask, dtype=wp.bool, device=source.device
             )
-            sensor.model = view
-        except BaseException:
-            context.init_from_model(source)
-            context._RenderContext__topology_particle_mask = self._original_mask
-            raise
+        self.sensor = new_sensor
+        self.context = new_context
         self._built = False
 
     def publish(self, geometry, revision):
@@ -790,31 +949,36 @@ class _ClothVisualGeometry:
             model.bvh_refit_shapes(state)
 
     def close(self):
+        previous = self._previous_sensor
         if self.sensor is None:
-            return
-        self.context.init_from_model(self.original)
-        self.context._RenderContext__topology_particle_mask = self._original_mask
-        self.sensor.model = self.original
+            return previous
         self.sensor = self.context = self.model = self.original = self._original_mask = None
+        self._previous_sensor = None
         self.meshes.clear()
         self.node_indices.clear()
+        return previous
 
 
 class NewtonWarpRenderer(BaseRenderer):
-    """Newton Warp backend for tiled camera rendering."""
+    """Newton Warp backend for camera rendering via ``newton.sensors.SensorCamera``."""
 
     RenderData = RenderData
+    _stage: Any = None
+    _seg_mapper: NewtonSegmentationMapper | None = None
+    _dynamic_geometry: _DynamicTriangleGeometry | None = None
+    _cloth_geometry: _ClothVisualGeometry | None = None
 
     def __init__(self, cfg: NewtonWarpRendererCfg):
         """Pre-physics initialization."""
         self.cfg = cfg
-        self.newton_sensor: newton.sensors.SensorTiledCamera | None = None
+        self.newton_sensor: newton.sensors.SensorCamera | None = None
         # USD stage captured in ``prepare_cameras``; used by the segmentation mapper to read semantics.
         self._stage: Any = None
         # Shared, scene-static segmentation lookup builder, created lazily in ``create_render_data``.
         self._seg_mapper: NewtonSegmentationMapper | None = None
         self._dynamic_geometry = None
         self._cloth_geometry = None
+        self._render_data_refs: weakref.WeakSet[RenderData] = weakref.WeakSet()
 
         sim = SimulationContext.instance()
         self.newton_cfg = NewtonBackendCfg(physics_cfg=sim.cfg.physics, device=sim.device)
@@ -822,38 +986,84 @@ class NewtonWarpRenderer(BaseRenderer):
         sim.requires_usd_stage |= requires_stage
         sim.requires_newton_model |= requires_model
 
+    def _build_sensor(self, model: newton.Model) -> newton.sensors.SensorCamera:
+        """Construct a ``SensorCamera`` configured from ``self.cfg`` and ready for graph capture."""
+        render_order = newton.sensors.SensorCamera.RenderOrder.TILED
+        if self.cfg.render_order == "pixel_priority":
+            render_order = newton.sensors.SensorCamera.RenderOrder.PIXEL_PRIORITY
+        elif self.cfg.render_order == "view_priority":
+            render_order = newton.sensors.SensorCamera.RenderOrder.VIEW_PRIORITY
+
+        sensor = newton.sensors.SensorCamera(
+            model,
+            default_render_config=newton.sensors.SensorCamera.RenderConfig(
+                enable_textures=self.cfg.enable_textures,
+                enable_shadows=self.cfg.enable_shadows,
+                enable_ambient_lighting=self.cfg.enable_ambient_lighting,
+                enable_backface_culling=self.cfg.enable_backface_culling,
+                max_distance=self.cfg.max_distance,
+                render_order=render_order,
+                tile_width=self.cfg.tile_rendering_width,
+                tile_height=self.cfg.tile_rendering_height,
+                block_dim=self.cfg.kernel_block_dim,
+            ),
+        )
+
+        if self.cfg.create_default_light:
+            sensor.create_default_light(enable_shadows=self.cfg.enable_shadows)
+
+        _ensure_sensor_graph_ready(sensor)
+        return sensor
+
+    def _rebuild_segmentation_mapper(self) -> None:
+        """Rebuild the cached segmentation mapper against the active sensor model when already initialized."""
+        old_mapper = getattr(self, "_seg_mapper", None)
+        if old_mapper is None:
+            return
+        model = _sensor_model(self.newton_sensor) or getattr(getattr(self, "backend", None), "model", None)
+        if model is None:
+            return
+        active_keys = list(getattr(old_mapper, "_mappings", {}).keys())
+        refs = getattr(self, "_render_data_refs", None)
+        if refs:
+            for rd in list(refs):
+                for _dest, seg_mapping in getattr(rd, "_seg_dests", {}).values():
+                    key = (seg_mapping.kind, seg_mapping.colorize)
+                    if key not in active_keys:
+                        active_keys.append(key)
+        stage = self._stage if getattr(self, "_stage", None) is not None else getattr(old_mapper, "_stage", None)
+        cfg = getattr(self, "cfg", None) or getattr(old_mapper, "_cfg", None)
+        plan = getattr(old_mapper, "_plan", None)
+        rebuilt = NewtonSegmentationMapper(model, stage, cfg, plan)
+        for kind, colorize in active_keys:
+            rebuilt.build_mapping(kind, colorize)
+        self._seg_mapper = rebuilt
+
+    def _rebind_render_data_sensor(self, sensor: newton.sensors.SensorCamera | None) -> None:
+        """Keep live ``RenderData`` handles aligned after a sensor swap and invalidate cached graphs."""
+        refs = getattr(self, "_render_data_refs", None)
+        if not refs:
+            return
+        seg_mapper = getattr(self, "_seg_mapper", None)
+        for rd in list(refs):
+            rd.newton_sensor = sensor
+            rd.graph = None
+            if seg_mapper is not None and rd._seg_mapper is not seg_mapper:
+                rd._seg_mapper = seg_mapper
+                for output_name, (dest, old_mapping) in list(rd._seg_dests.items()):
+                    new_mapping = seg_mapper.get_mapping(old_mapping.kind, old_mapping.colorize)
+                    rd._seg_dests[output_name] = (dest, new_mapping)
+                for output_name, (dest_4d, old_mapping) in list(rd._seg_dests_4d.items()):
+                    new_mapping = seg_mapper.get_mapping(old_mapping.kind, old_mapping.colorize)
+                    rd._seg_dests_4d[output_name] = (dest_4d, new_mapping)
+
     def initialize(self) -> None:
         """Acquire the clone-built native resource and bind its SDP layout."""
         sim = SimulationContext.instance()
         self.backend = sim.get_or_create_backend(self.newton_cfg)
         self._scene_data_provider = sim.get_scene_data_provider()
         self._transform_mapping = self._scene_data_provider.create_mapping(list(self.backend.model.body_label))
-
-        self.newton_sensor = newton.sensors.SensorTiledCamera(
-            self.backend.model,
-            default_render_config=newton.sensors.SensorTiledCamera.RenderConfig(
-                enable_textures=self.cfg.enable_textures,
-                enable_shadows=self.cfg.enable_shadows,
-                enable_ambient_lighting=self.cfg.enable_ambient_lighting,
-                enable_backface_culling=self.cfg.enable_backface_culling,
-                max_distance=self.cfg.max_distance,
-                render_order=newton.sensors.SensorTiledCamera.RenderOrder.TILED,
-                tile_width=self.cfg.tile_rendering_width,
-                tile_height=self.cfg.tile_rendering_height,
-            ),
-        )
-
-        if self.cfg.render_order == "pixel_priority":
-            self.newton_sensor.default_render_config.render_order = (
-                newton.sensors.SensorTiledCamera.RenderOrder.PIXEL_PRIORITY
-            )
-        elif self.cfg.render_order == "view_priority":
-            self.newton_sensor.default_render_config.render_order = (
-                newton.sensors.SensorTiledCamera.RenderOrder.VIEW_PRIORITY
-            )
-
-        if self.cfg.create_default_light:
-            self.newton_sensor.utils.create_default_light(enable_shadows=self.cfg.enable_shadows)
+        self.newton_sensor = self._build_sensor(self.backend.model)
 
     @property
     def visual_material_writer(self):
@@ -909,7 +1119,7 @@ class NewtonWarpRenderer(BaseRenderer):
         pass
 
     def create_render_data(self, spec: CameraRenderSpec) -> RenderData:
-        """Create render data for the Newton tiled camera.
+        """Create render data for the Newton Warp camera.
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.create_render_data`."""
 
         # Build the shared segmentation mapper and its per-kind lookup tables up-front for all
@@ -918,7 +1128,8 @@ class NewtonWarpRenderer(BaseRenderer):
         has_instance = RenderBufferKind.INSTANCE_SEGMENTATION in spec.cfg.data_types
         if (has_semantic or has_instance) and self._seg_mapper is None:
             plan = SimulationContext.instance().get_clone_plan()
-            self._seg_mapper = NewtonSegmentationMapper(self.newton_sensor.model, self._stage, self.cfg, plan)
+            model = _sensor_model(self.newton_sensor) or self.backend.model
+            self._seg_mapper = NewtonSegmentationMapper(model, self._stage, self.cfg, plan)
         if has_semantic:
             self._seg_mapper.build_mapping(
                 RenderBufferKind.SEMANTIC_SEGMENTATION, bool(self.cfg.colorize_semantic_segmentation)
@@ -928,7 +1139,10 @@ class NewtonWarpRenderer(BaseRenderer):
                 RenderBufferKind.INSTANCE_SEGMENTATION, bool(self.cfg.colorize_instance_segmentation)
             )
 
-        return RenderData(self.newton_sensor, spec, seg_mapper=self._seg_mapper, renderer_cfg=self.cfg)
+        render_data = RenderData(self.newton_sensor, spec, seg_mapper=self._seg_mapper, renderer_cfg=self.cfg)
+        if hasattr(self, "_render_data_refs"):
+            self._render_data_refs.add(render_data)
+        return render_data
 
     def set_outputs(self, render_data: RenderData, output_data: dict[str, ProxyArray]):
         """Store output buffers. See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.set_outputs`."""
@@ -990,8 +1204,16 @@ class NewtonWarpRenderer(BaseRenderer):
             if self._dynamic_geometry is not None:
                 raise RuntimeError("Declare cloth visual geometry before dynamic liquid surfaces.")
             self._cloth_geometry = _ClothVisualGeometry(
-                self.newton_sensor, geometry, materials, self.backend.deformable_ranges
+                self.newton_sensor,
+                geometry,
+                materials,
+                self.backend.deformable_ranges,
+                sensor_factory=self._build_sensor,
             )
+            self.newton_sensor = self._cloth_geometry.sensor
+            if getattr(self, "_seg_mapper", None) is not None:
+                self._rebuild_segmentation_mapper()
+            self._rebind_render_data_sensor(self.newton_sensor)
         self._cloth_geometry.publish(geometry, revision)
 
     def set_dynamic_geometry(self, geometry: dict, revision: int, hidden_particle_ranges=()) -> None:
@@ -1007,6 +1229,7 @@ class NewtonWarpRenderer(BaseRenderer):
             raise RuntimeError("Initialize the renderer before publishing dynamic geometry.")
         if self._dynamic_geometry is None:
             self._dynamic_geometry = _DynamicTriangleGeometry(self.newton_sensor)
+            self._rebind_render_data_sensor(self.newton_sensor)
         self._dynamic_geometry.publish(geometry, revision, hidden_particle_ranges)
 
     def render(self, render_data: RenderData):
@@ -1043,12 +1266,13 @@ class NewtonWarpRenderer(BaseRenderer):
             )
 
     def _launch_render(self, render_data: RenderData) -> None:
-        """Launch the tiled-camera render kernels for sensor graph capture."""
-        # default_render_config is shared state across all Newton sensors, so set max_distance
-        # immediately before each render call rather than once in create_render_data.
+        """Launch the ``SensorCamera`` render kernels for sensor graph capture."""
+        # default_render_config is shared state across all Newton cameras on this renderer, so set
+        # per-camera max_distance and block_dim immediately before each render call.
         self.newton_sensor.default_render_config.max_distance = (
             render_data.far_clip if render_data.far_clip is not None else self.cfg.max_distance
         )
+        self.newton_sensor.default_render_config.block_dim = self.cfg.kernel_block_dim
 
         # Use the renderer's clear value to fill distance_to_camera background when it is the only
         # depth output requested. This avoids a post-render kernel pass for that common case.
@@ -1061,6 +1285,9 @@ class NewtonWarpRenderer(BaseRenderer):
             and not (_depth_kinds & render_data._PLANE_DEPTH_KINDS)
         )
 
+        if self._dynamic_geometry is not None:
+            self._dynamic_geometry.sync(self.backend.state_0)
+
         self.newton_sensor.update(
             self.backend.state_0,
             render_data.camera_transforms,
@@ -1072,12 +1299,13 @@ class NewtonWarpRenderer(BaseRenderer):
             forward_depth_image=render_data.outputs.forward_depth_image,
             normal_image=render_data.outputs.normals_image,
             shape_index_image=render_data.outputs.shape_index_image,
+            world_indices=render_data.world_indices,
             # ARGB 93% gray to improve visibility of dark objects and align with RTX renderer background
-            clear_data=newton.sensors.SensorTiledCamera.ClearData(
+            clear_data=newton.sensors.SensorCamera.ClearData(
                 clear_color=render_data.clear_color,
                 **({"clear_depth": render_data.far_clip} if _use_depth_clear else {}),
             ),
-            kernel_block_dim=self.cfg.kernel_block_dim,
+            sync_deformables=self._dynamic_geometry is None,
         )
 
         if render_data.outputs.hdr_color_image is not None and render_data._hdr_background_color is not None:
@@ -1111,6 +1339,8 @@ class NewtonWarpRenderer(BaseRenderer):
         """Release the camera's buffers and captured query.
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.cleanup`."""
         if render_data:
+            if hasattr(self, "_render_data_refs"):
+                self._render_data_refs.discard(render_data)
             render_data.graph = None
             render_data.newton_sensor = None
 
@@ -1120,6 +1350,9 @@ class NewtonWarpRenderer(BaseRenderer):
             self._dynamic_geometry.close()
             self._dynamic_geometry = None
         if self._cloth_geometry is not None:
-            self._cloth_geometry.close()
+            self.newton_sensor = self._cloth_geometry.close()
             self._cloth_geometry = None
+        if hasattr(self, "_render_data_refs"):
+            self._render_data_refs.clear()
+        self._seg_mapper = None
         self.newton_sensor = self.backend = self._scene_data_provider = self._transform_mapping = None

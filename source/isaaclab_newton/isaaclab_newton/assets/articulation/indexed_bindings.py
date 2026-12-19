@@ -12,6 +12,7 @@ buffers for Lab kernels and publish writes through the original, complete model.
 from __future__ import annotations
 
 from functools import wraps
+from inspect import Parameter, signature
 from typing import Any
 
 import warp as wp
@@ -23,6 +24,64 @@ from isaaclab_newton.physics import NewtonManager as SimulationManager
 from .joint_property_contracts import validate_joint_friction_write
 
 
+def _resolve_articulation_view_cls(view_cls=None):
+    if view_cls is not None:
+        return view_cls
+    from newton.selection import ArticulationView
+
+    return ArticulationView
+
+
+def supports_non_homogeneous_view(view_cls=None) -> bool:
+    """Return whether *view_cls* accepts ``homogeneous=...`` in ``__init__``."""
+    cls = _resolve_articulation_view_cls(view_cls)
+    try:
+        params = signature(cls.__init__).parameters
+    except (TypeError, ValueError):
+        return False
+    if "homogeneous" in params:
+        return True
+    return any(param.kind is Parameter.VAR_KEYWORD for param in params.values())
+
+
+def create_articulation_view(model, pattern, *, homogeneous: bool = False, view_cls=None, **kwargs):
+    """Construct an ``ArticulationView`` with dual-compatible ``homogeneous`` probing.
+
+    Works against both installed Newton 1.8 ``site-packages`` and workspace Newton 1.9+,
+    as well as legacy or mock view classes that only expose ``allow_partial_layouts``
+    or omit ``homogeneous``.
+    """
+    cls = _resolve_articulation_view_cls(view_cls)
+    call_kwargs = dict(kwargs)
+    try:
+        params = signature(cls.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_var_kw = any(param.kind is Parameter.VAR_KEYWORD for param in params.values())
+    if "homogeneous" in params or accepts_var_kw:
+        call_kwargs["homogeneous"] = homogeneous
+    elif not homogeneous and "allow_partial_layouts" in params:
+        call_kwargs["allow_partial_layouts"] = True
+    return cls(model, pattern, **call_kwargs)
+
+
+def view_uses_explicit_indices(view) -> bool:
+    """Return True if *view* addresses any built-in, custom, or root layout via explicit indices."""
+    if bool(getattr(view, "uses_explicit_model_indices", False)):
+        return True
+    frequency_layouts = getattr(view, "frequency_layouts", None) or {}
+    if any(
+        layout is not None and bool(getattr(layout, "uses_explicit_model_indices", False))
+        for layout in frequency_layouts.values()
+    ):
+        return True
+    root_layouts = getattr(view, "_root_layouts", None) or ()
+    return any(
+        layout is not None and bool(getattr(layout, "uses_explicit_model_indices", False))
+        for layout in root_layouts
+    )
+
+
 @wp.kernel(enable_backward=False)
 def _select_rows(ids: wp.array(dtype=Any), mask: wp.array(dtype=wp.bool)):
     mask[wp.int32(ids[wp.tid()])] = True
@@ -32,7 +91,11 @@ _SELECT_ROWS = IndexKernelDispatcher(_select_rows, ("ids",))
 
 
 @wp.kernel(enable_backward=False)
-def _gather_gravity(source: wp.array(dtype=wp.vec3), worlds: wp.array(dtype=int), target: wp.array(dtype=wp.vec3)):
+def _gather_gravity(
+    source: wp.array(dtype=wp.vec3),
+    worlds: wp.array(dtype=int),
+    target: wp.array(dtype=wp.vec3),
+):
     row = wp.tid()
     world = worlds[row]
     if world < 0:
@@ -43,45 +106,112 @@ def _gather_gravity(source: wp.array(dtype=wp.vec3), worlds: wp.array(dtype=int)
 class IndexedBindings:
     """Track the full native selection arrays underlying Lab's sliced aliases."""
 
-    def __init__(self, view):
+    def __init__(
+        self,
+        view,
+        *,
+        model=None,
+        state_getter=None,
+        state_1_getter=None,
+        control_getter=None,
+    ):
         self.view = view
-        self.model = SimulationManager.get_model()
+        self._managed = model is None and state_getter is None and control_getter is None
+        self.model = SimulationManager.get_model() if model is None else model
+        self._state_getter = state_getter
+        self._state_1_getter = state_1_getter
+        self._control_getter = control_getter
         if view.model is not self.model:
             raise RuntimeError("Newton articulation model changed; rebuild the articulation view before rebinding.")
-        if view.count_per_world != 1:
-            raise ValueError("Isaac Lab articulations require one selected articulation per world.")
-        self.enabled = (
-            view.is_sparse
-            or view.world_count != self.model.world_count
-            or any(
-                layout is not None and layout.uses_explicit_model_indices for layout in view.frequency_layouts.values()
+        self.count_per_world = int(getattr(view, "count_per_world", 1))
+        if self.count_per_world != 1:
+            raise ValueError(
+                "Isaac Lab articulations require exactly one selected articulation per world "
+                f"(got count_per_world={self.count_per_world})."
             )
+        self.enabled = (
+            bool(getattr(view, "is_sparse", False))
+            or getattr(view, "world_count", self.model.world_count) != self.model.world_count
+            or view_uses_explicit_indices(view)
         )
         self.entries = {}
         self.writing = False
         self.row_mask = wp.zeros(view.count, dtype=wp.bool, device=view.device) if self.enabled else None
 
+    def _get_model(self):
+        return SimulationManager.get_model() if self._managed else self.model
+
+    def _get_state_0(self):
+        if self._state_getter is not None:
+            return self._state_getter()
+        return SimulationManager.get_state_0() if self._managed else None
+
+    def _get_state_1(self):
+        if self._state_1_getter is not None:
+            return self._state_1_getter()
+        return SimulationManager.get_state_1() if self._managed else None
+
+    def _get_control(self):
+        if self._control_getter is not None:
+            return self._control_getter()
+        return SimulationManager.get_control() if self._managed else None
+
     def _source(self, kind):
-        if SimulationManager.get_model() is not self.model:
+        current_model = self._get_model()
+        if current_model is not self.model:
             raise RuntimeError("Newton articulation model changed; rebuild the articulation view before rebinding.")
         return {
-            "model": SimulationManager.get_model,
-            "state": SimulationManager.get_state_0,
-            "control": SimulationManager.get_control,
+            "model": self._get_model,
+            "state": self._get_state_0,
+            "control": self._get_control,
         }[kind]()
+
+    def is_root_available(self) -> bool:
+        """Return whether the bound view exposes root transforms/velocities."""
+        if getattr(self.view, "_root_unavailable_reason", None) is not None:
+            return False
+        root_layouts = getattr(self.view, "_root_layouts", None)
+        if root_layouts is not None and any(layout is None for layout in root_layouts):
+            return False
+        return True
+
+    def is_attribute_available(self, name: str, source=None) -> bool:
+        """Return whether attribute *name* has an available layout on this view."""
+        freq_name = ":".join(name.split(".")) if "." in name else name
+        freq_source = self.model if source is None else source
+        get_freq = getattr(freq_source, "get_attribute_frequency", None)
+        if not callable(get_freq):
+            get_freq = getattr(self.model, "get_attribute_frequency", None)
+        if not callable(get_freq):
+            return False
+        try:
+            freq = get_freq(freq_name)
+        except Exception:
+            return False
+        unavailable = getattr(self.view, "_unavailable_reasons", None) or {}
+        if freq in unavailable:
+            return False
+        layouts = getattr(self.view, "frequency_layouts", None) or {}
+        return layouts.get(freq) is not None
 
     def _bind(self, key, source, getter, setter):
         values = getter(source)
         if self.enabled and values is not None:
-            # A sparse or mixed layout can still return native aliases for some
-            # frequencies. Own every dense binding so state swaps never copy into
-            # an inactive native State through one of those aliases.
+            # A sparse, multi-articulation, or explicit-index layout can return
+            # copies or native aliases depending on frequency. Own every dense
+            # binding so state swaps never copy into an inactive native State
+            # and copy-backed getters always flush back through the setter.
             values = wp.clone(values)
+            control = self._get_control()
             kind = (
-                "model" if source is self.model else "control" if source is SimulationManager.get_control() else "state"
+                "model"
+                if source is self.model
+                else "control"
+                if (control is not None and source is control)
+                else "state"
             )
             self.entries[key] = (values, kind, getter, setter)
-            if kind == "state" and (other_state := SimulationManager.get_state_1()) is not None:
+            if kind == "state" and (other_state := self._get_state_1()) is not None:
                 getter(other_state)
         return values
 
@@ -94,7 +224,7 @@ class IndexedBindings:
         )
 
     def get_root_transforms(self, source):
-        if not self.view.is_floating_base:
+        if self.view.is_floating_base is False:
             source = self.model
         return self._bind("root_pose", source, self.view.get_root_transforms, self.view.set_root_transforms)
 
@@ -120,10 +250,13 @@ class IndexedBindings:
             if key not in self.entries:
                 continue
             bound, kind, getter, _ = self.entries[key]
-            current = getter(self._source(kind))
+            src = self._source(kind)
+            if src is None:
+                continue
+            current = getter(src)
             # Newton alternates State objects inside a decimation loop. Keep Lab's
             # aliases pinned even when the native getter uses a different cache entry.
-            if current.ptr != bound.ptr:
+            if current is not None and current.ptr != bound.ptr:
                 wp.copy(bound, current)
 
     def flush(self, *keys, mask=None):
@@ -132,14 +265,19 @@ class IndexedBindings:
         for key in keys:
             if key in self.entries:
                 bound, kind, _, setter = self.entries[key]
-                setter(self._source(kind), bound, mask)
+                src = self._source(kind)
+                if src is not None:
+                    setter(src, bound, mask)
 
     def refresh_gravity(self, target):
         if self.enabled:
+            world_ids = getattr(self.view, "world_ids", None)
+            if world_ids is None:
+                world_ids = wp.array(list(range(self.view.world_count)), dtype=int, device=self.view.device)
             wp.launch(
                 _gather_gravity,
                 dim=self.view.count,
-                inputs=[self._source("model").gravity, self.view.world_ids],
+                inputs=[self._source("model").gravity, world_ids],
                 outputs=[target],
                 device=self.view.device,
             )
@@ -178,6 +316,10 @@ def indexed_write(*keys):
                 kwargs["env_mask"] = env_mask
             if not bindings.enabled:
                 return method(self, *args, **kwargs)
+            if "root_pose" in keys and not self.root_view.is_floating_base:
+                from newton import ModelFlags
+
+                SimulationManager.assert_notify_model_changed_graphable(ModelFlags.JOINT_PROPERTIES)
             # Writers may read related inertia, root frames or joint properties.
             bindings.refresh()
             self.data._gather_joint_coordinates()
@@ -190,7 +332,11 @@ def indexed_write(*keys):
                     mask = bindings.row_mask
                     mask.zero_()
                     wp.launch(
-                        _SELECT_ROWS.select(ids), dim=ids.shape[0], inputs=[ids], outputs=[mask], device=self.device
+                        _SELECT_ROWS.select(ids),
+                        dim=ids.shape[0],
+                        inputs=[ids],
+                        outputs=[mask],
+                        device=self.device,
                     )
                 bindings.flush(*keys, mask=mask)
                 # Fixed-root writes notify the solver synchronously in the native
@@ -198,8 +344,8 @@ def indexed_write(*keys):
                 if "root_pose" in keys and not self.root_view.is_floating_base:
                     from newton import ModelFlags
 
-                    if SimulationManager._solver is not None:
-                        SimulationManager._solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+                    if SimulationManager._notify_solvers():
+                        SimulationManager.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
                 return result
             finally:
                 bindings.writing = False

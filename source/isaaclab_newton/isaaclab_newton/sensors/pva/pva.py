@@ -61,7 +61,10 @@ class Pva(BasePva):
 
         offset_xform = wp.transform(cfg.offset.pos, cfg.offset.rot)
         self._site_label = NewtonManager.cl_register_site(cfg.prim_path, offset_xform)
-        NewtonManager.request_extended_state_attribute("body_qdd")
+        if hasattr(NewtonManager, "request_observable"):
+            NewtonManager.request_observable("body_qdd")
+        else:
+            NewtonManager.request_extended_state_attribute("body_qdd")
 
         logger.info(f"Pva '{cfg.prim_path}': site registered (label='{self._site_label}')")
 
@@ -167,6 +170,15 @@ class Pva(BasePva):
                 "Access sensor data only after sim.reset() has been called."
             )
         state = NewtonManager.backend.state_0
+        observables = NewtonManager.get_observables() if hasattr(NewtonManager, "get_observables") else None
+        body_qdd = getattr(observables, "body_qdd", None) if observables is not None else None
+        if body_qdd is None:
+            body_qdd = getattr(state, "body_qdd", None)
+        if body_qdd is None:
+            raise RuntimeError(
+                f"Pva '{self.cfg.prim_path}': rigid-body acceleration ('body_qdd') is unavailable "
+                "from solver observables or simulation state."
+            )
 
         wp.launch(
             pva_update_kernel,
@@ -181,7 +193,7 @@ class Pva(BasePva):
                 self._newton_model.body_world,
                 state.body_q,
                 state.body_qd,
-                state.body_qdd,
+                body_qdd,
                 self._timestamp,
             ],
             outputs=[
@@ -262,4 +274,7 @@ class Pva(BasePva):
         # Re-register so a subsequent start_simulation picks them up.
         offset_xform = wp.transform(self.cfg.offset.pos, self.cfg.offset.rot)
         self._site_label = NewtonManager.cl_register_site(self.cfg.prim_path, offset_xform)
-        NewtonManager.request_extended_state_attribute("body_qdd")
+        if hasattr(NewtonManager, "request_observable"):
+            NewtonManager.request_observable("body_qdd")
+        else:
+            NewtonManager.request_extended_state_attribute("body_qdd")
