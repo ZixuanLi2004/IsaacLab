@@ -79,6 +79,7 @@ from isaaclab.sim import SimulationContext
 from isaaclab.utils.warp import ProxyArray
 from isaaclab.utils.warp.warp_math import convert_camera_frame_orientation_convention_wp
 
+from isaaclab_ov.renderers.lights import LightBindingSpec, OVRTXLightWriter
 from isaaclab_ov.renderers.ovrtx_annotator_utils import (
     build_instance_id_to_labels_and_semantics,
     build_semantic_id_to_labels,
@@ -420,6 +421,8 @@ class OVRTXRenderer(BaseRenderer):
         self._output_id_color_buffers: dict[str, wp.array] = {}
         self._clone_plan: ClonePlan | None = None
         self._visual_material_writer_ref: weakref.ReferenceType[OVRTXVisualMaterialWriter] | None = None
+        self._light_writer_ref: weakref.ReferenceType[OVRTXLightWriter] | None = None
+        self._light_partition_targets: list[tuple[str, str]] = []
 
         # Selected once at construction so every dispatch method below sees a stable path for the
         # lifetime of the renderer, even if the environment variable changes mid-process.
@@ -451,6 +454,24 @@ class OVRTXRenderer(BaseRenderer):
     def visual_material_writer(self):
         """Return the detached-scene material-writer factory."""
         return self._create_visual_material_writer
+
+    def register_light_writer(self, writer: OVRTXLightWriter | None) -> None:
+        """Register (or clear with ``None``) the active per-renderer :class:`OVRTXLightWriter`."""
+        self._light_writer_ref = weakref.ref(writer) if writer is not None else None
+
+    def create_light_writer(self, specs: Sequence[LightBindingSpec]) -> OVRTXLightWriter:
+        """Compile an :class:`OVRTXLightWriter` against the ingested detached scene and register it."""
+        if not self._initialized_scene:
+            raise RuntimeError("OVRTX must ingest its detached scene before light writes are compiled.")
+        writer = OVRTXLightWriter(self, specs)
+        self.register_light_writer(writer)
+        return writer
+
+    @property
+    def light_writer(self) -> OVRTXLightWriter | None:
+        """Return the currently registered light writer, or ``None`` if unset or garbage-collected."""
+        ref = getattr(self, "_light_writer_ref", None)
+        return ref() if ref is not None else None
 
     def prepare_cameras(self, stage: Any, spec: CameraRenderSpec) -> None:
         """Resolve the camera's PPISP cfg and apply OVRTX-specific USD overrides.
@@ -493,8 +514,9 @@ class OVRTXRenderer(BaseRenderer):
         logger.info("Preparing stage (%d envs)...", num_envs)
         create_scene_partition_attributes(stage, num_envs)
 
-        # Composed scales must be read while the full stage is still live, before export trims it.
+        # Composed scales and env-local light partitions must be read while the full stage is still live.
         self._capture_object_scales(stage)
+        self._capture_light_partitions(stage)
 
         # OVRTX cannot clone onto existing prims. Keep environment roots unless explicitly cloned;
         # asset-level clones need their parents' authored environment transforms.
@@ -552,6 +574,62 @@ class OVRTXRenderer(BaseRenderer):
                             (template.format(world_id) + path[len(root) :], scale) for world_id in ids
                         )
 
+    def _capture_light_partitions(self, stage: Any) -> None:
+        """Record per-env ``omni:scenePartition`` targets for all env-local UsdLux prims before export.
+
+        Traverses the active :class:`~isaaclab.cloner.ClonePlan` while the full USD stage is live,
+        strictly skipping the shared world (``group == 0`` / ``world_id < 0``) so stage-level shared
+        lights such as ``/World/background`` are never partitioned, and skipping instance proxies.
+        """
+        targets: list[tuple[str, str]] = []
+        self._light_partition_targets = targets
+        plan = self._clone_plan
+        if plan is None:
+            return
+
+        from pxr import Usd, UsdLux
+
+        sources = cloner_path.get_asset_prototype_paths(plan)
+        templates, starts, world_ids, world_starts = cloner_path.get_world_prototype_asset_templates(
+            plan, include_world_indices=True
+        )
+        destinations: dict[str, list[tuple[str, list[int]]]] = {}
+        for group, (start, end) in enumerate(zip(starts[:-1], starts[1:], strict=True)):
+            if group == 0:
+                # Group 0 is the shared world (world_id == -1); never partition shared lights.
+                continue
+            ids = [
+                int(world_id)
+                for world_id in world_ids[world_starts[group] : world_starts[group + 1]]
+                if int(world_id) >= 0
+            ]
+            if not ids:
+                continue
+            for index in range(start, end):
+                source = sources[plan.topology.world_prototypes[index]]
+                if source is None:
+                    continue
+                destinations.setdefault(source, []).append((templates[index], ids))
+
+        seen_paths: set[str] = set()
+        for root, root_targets in destinations.items():
+            root_prim = stage.GetPrimAtPath(root)
+            if not root_prim or not root_prim.IsValid():
+                continue
+            for prim in Usd.PrimRange(root_prim):
+                if prim.IsInstanceProxy() or not prim.HasAPI(UsdLux.LightAPI):
+                    continue
+                path = str(prim.GetPath())
+                suffix = cloner_path.relative_to(path, root)
+                if suffix is None:
+                    continue
+                for template, ids in root_targets:
+                    for world_id in ids:
+                        dest_path = template.format(world_id) + suffix
+                        if dest_path not in seen_paths:
+                            seen_paths.add(dest_path)
+                            targets.append((dest_path, f"env_{world_id}"))
+
     def _create_object_scale_array(self, object_paths: list[str]) -> wp.array:
         """Build the device scale array aligned with the published body binding order.
 
@@ -593,6 +671,8 @@ class OVRTXRenderer(BaseRenderer):
             render_data,
             device_id=self._warp_device.ordinal,
             enable_shadows=self.cfg.enable_shadows,
+            ambient_light_intensity=self.cfg.ambient_light_intensity,
+            transparent_background=self.cfg.transparent_background,
         )
         self._render_product_paths.append(render_product_path)
 
@@ -698,13 +778,26 @@ class OVRTXRenderer(BaseRenderer):
             )
 
     def _update_scene_partitions_after_clone(self, camera_paths: Sequence[str]) -> None:
-        """Assign environment partitions to cloned roots and the declared camera batch."""
+        """Assign environment partitions to cloned roots, cameras, and env-local lights."""
         num_envs = len(camera_paths)
         env_paths = [self._clone_plan.env_template.format(i) for i in range(num_envs)]
         tokens = [f"env_{i}" for i in range(num_envs)]
         if self._use_ovstage:
             tokens = np.array([self.backend.paths.intern_token(token) for token in tokens], dtype=np.uint64)
-        for paths, attribute in ((env_paths, "primvars:omni:scenePartition"), (camera_paths, "omni:scenePartition")):
+        batches: list[tuple[Sequence[str], str, Any]] = [
+            (env_paths, "primvars:omni:scenePartition", tokens),
+            (camera_paths, "omni:scenePartition", tokens),
+        ]
+        light_targets = getattr(self, "_light_partition_targets", ())
+        if light_targets:
+            light_paths = [path for path, _ in light_targets]
+            light_tokens: Any = [token for _, token in light_targets]
+            if self._use_ovstage:
+                light_tokens = np.array(
+                    [self.backend.paths.intern_token(token) for token in light_tokens], dtype=np.uint64
+                )
+            batches.append((light_paths, "omni:scenePartition", light_tokens))
+        for paths, attribute, batch_tokens in batches:
             if self._use_ovstage:
                 path_list = self.backend.paths.create_path_list_from_strings(paths)
                 with self.backend.stage.query_from_path_list(path_list) as query:
@@ -712,13 +805,13 @@ class OVRTXRenderer(BaseRenderer):
                         query,
                         attribute,
                         ordinal=self._current_ordinal,
-                        tensors=tokens,
+                        tensors=batch_tokens,
                         is_array=False,
                         semantic=ovstage.AttributeSemantic.TOKEN_ID,
                     ).wait()
                 self.backend.paths.destroy_path_list(path_list)
             else:
-                self.backend.renderer.write_attribute(paths, attribute, tokens, semantic=Semantic.TOKEN_STRING)
+                self.backend.renderer.write_attribute(paths, attribute, batch_tokens, semantic=Semantic.TOKEN_STRING)
 
     def _setup_xform_bindings_legacy(self):
         """Bind the body paths published through SDP."""
@@ -851,6 +944,8 @@ class OVRTXRenderer(BaseRenderer):
             render_data,
             device_id=self._warp_device.ordinal,
             enable_shadows=self.cfg.enable_shadows,
+            ambient_light_intensity=self.cfg.ambient_light_intensity,
+            transparent_background=self.cfg.transparent_background,
         )
         if self._use_ovstage:
             reference = ovstage.population.add_usd_reference_from_string(self.backend.stage, usd, f"/{scope}")
@@ -1377,16 +1472,39 @@ class OVRTXRenderer(BaseRenderer):
             with self._map_render_var_to_dlpack(motion_var) as tiled_motion_vectors_data:
                 self._launch_extract_all_tiles(render_data, tiled_motion_vectors_data, output_buffers["motion_vectors"])
 
+    @staticmethod
+    def _drain_writers(material_writer: Any, light_writer: Any) -> None:
+        """Drain material and light writers independently without masking a primary exception."""
+        primary_active = sys.exc_info()[0] is not None
+        first_drain_error: Exception | None = None
+        for label, writer in (("material", material_writer), ("light", light_writer)):
+            if writer is None:
+                continue
+            try:
+                writer.drain()
+            except Exception as e:
+                if primary_active or first_drain_error is not None:
+                    logger.warning("Error draining %s writes after a failed render: %s", label, e, exc_info=True)
+                else:
+                    first_drain_error = e
+        if first_drain_error is not None:
+            raise first_drain_error
+
     def _render_legacy(self, render_data: Sequence[OVRTXCameraRenderData]) -> None:
         """Render the requested camera products in one native submission."""
         if not self._initialized_scene:
             raise RuntimeError("Scene not initialized. Call initialize() first.")
         if self.backend.renderer is None or len(self._render_product_paths) == 0:
             return
-        material_writer = self._visual_material_writer_ref() if self._visual_material_writer_ref is not None else None
+        material_writer_ref = getattr(self, "_visual_material_writer_ref", None)
+        material_writer = material_writer_ref() if material_writer_ref is not None else None
+        light_writer_ref = getattr(self, "_light_writer_ref", None)
+        light_writer = light_writer_ref() if light_writer_ref is not None else None
         try:
             if material_writer is not None:
                 material_writer.publish()
+            if light_writer is not None:
+                light_writer.publish()
             products = set(self._render_product_paths)
             if self.cfg.async_rendering:
                 unread = {data.ready[0] for data in render_data if data.ready is not None}
@@ -1402,16 +1520,7 @@ class OVRTXRenderer(BaseRenderer):
                 result = self.backend.renderer.step(render_products=products, delta_time=_RENDER_DELTA_TIME)
                 self._process_render_products(render_data, result)
         finally:
-            if material_writer is not None:
-                # When another exception is already propagating, log the drain failure instead of
-                # replacing it. Losing it silently would hide a failed material write.
-                primary_active = sys.exc_info()[0] is not None
-                try:
-                    material_writer.drain()
-                except Exception as e:
-                    if not primary_active:
-                        raise
-                    logger.warning("Error draining material writes after a failed render: %s", e, exc_info=True)
+            self._drain_writers(material_writer, light_writer)
 
     def drain_pending_renders(self, cameras: Sequence[OVRTXCameraRenderData] | None = None) -> list[Exception]:
         """Complete native work without publishing observations into any camera."""
@@ -1650,6 +1759,8 @@ class OVRTXRenderer(BaseRenderer):
 
     def close(self) -> None:
         """Complete borrowed-buffer reads and release bindings; the registry owns the native engine."""
+        light_writer_ref = getattr(self, "_light_writer_ref", None)
+        light_writer = light_writer_ref() if light_writer_ref is not None else None
         try:
             with contextlib.ExitStack() as resources:
                 resources.callback(self._close_ovstage if self._use_ovstage else self._close_legacy)
@@ -1657,6 +1768,8 @@ class OVRTXRenderer(BaseRenderer):
                     resources.callback(self.cleanup, render_data)
                 resources.callback(self._transform_writes.close)
                 resources.callback(self._geometry_writes.close)
+                if light_writer is not None:
+                    resources.callback(light_writer.close)
         finally:
             self._transform_writes = _AsyncWriteBuffers(SceneDataFormat.TransposedMatrix44d() for _ in range(2))
             self._geometry_offsets.clear()
@@ -1667,6 +1780,10 @@ class OVRTXRenderer(BaseRenderer):
             self._output_id_color_buffers.clear()
             self._initialized_scene = False
             self._visual_material_writer_ref = None
+            self._light_writer_ref = None
+            light_targets = getattr(self, "_light_partition_targets", None)
+            if light_targets is not None:
+                light_targets.clear()
 
     # ---------------------------------------------------------------------------
     # ovstage implementation
@@ -1710,6 +1827,8 @@ class OVRTXRenderer(BaseRenderer):
             render_data,
             device_id=self._warp_device.ordinal,
             enable_shadows=self.cfg.enable_shadows,
+            ambient_light_intensity=self.cfg.ambient_light_intensity,
+            transparent_background=self.cfg.transparent_background,
         )
         self._render_product_paths.append(render_product_path)
 
@@ -1876,24 +1995,20 @@ class OVRTXRenderer(BaseRenderer):
             raise RuntimeError("Scene not initialized. Call initialize() first.")
         if self.backend.renderer is None or len(self._render_product_paths) == 0:
             return
-        # Commit all per-frame writes (transforms, geometries, camera, materials) then step.
+        # Commit all per-frame writes (transforms, geometries, camera, materials, lights) then step.
         # advance_write_floor must precede step — the renderer rejects ordinal > write_floor.
-        material_writer = self._visual_material_writer_ref() if self._visual_material_writer_ref is not None else None
+        material_writer_ref = getattr(self, "_visual_material_writer_ref", None)
+        material_writer = material_writer_ref() if material_writer_ref is not None else None
+        light_writer_ref = getattr(self, "_light_writer_ref", None)
+        light_writer = light_writer_ref() if light_writer_ref is not None else None
         try:
             if material_writer is not None:
                 material_writer.publish()
+            if light_writer is not None:
+                light_writer.publish()
             self.backend.stage.advance_write_floor(ordinal=self._current_ordinal).wait()
         finally:
-            if material_writer is not None:
-                # When another exception is already propagating, log the drain failure instead of
-                # replacing it. Losing it silently would hide a failed material write.
-                primary_active = sys.exc_info()[0] is not None
-                try:
-                    material_writer.drain()
-                except Exception as e:
-                    if not primary_active:
-                        raise
-                    logger.warning("Error draining material writes after a failed render: %s", e, exc_info=True)
+            self._drain_writers(material_writer, light_writer)
         # The ovstage path always renders synchronously. The ordinal advances before consumption: a
         # failed consumption must not leave the ordinal at the write floor set above.
         products = self.backend.renderer.step(

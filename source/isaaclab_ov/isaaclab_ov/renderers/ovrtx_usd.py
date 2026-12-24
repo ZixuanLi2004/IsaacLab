@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from pxr import Sdf, Usd, UsdGeom
+from pxr import Sdf, Usd, UsdGeom, UsdLux
 
 if TYPE_CHECKING:
     from isaaclab.renderers.camera_render_spec import CameraRenderSpec
@@ -186,6 +186,8 @@ def build_render_scope_usd(
     *,
     device_id: int | None = None,
     enable_shadows: bool = False,
+    ambient_light_intensity: float = 1.0,
+    transparent_background: bool = False,
 ) -> str:
     """Build the camera's USD scope containing its RenderProduct and Vars.
 
@@ -200,10 +202,31 @@ def build_render_scope_usd(
             OVRTX assigns the device automatically.
         enable_shadows: Whether lights cast shadows. Defaults to False. Only honored in RTX Minimal
             mode, selected by ``simple_shading_*`` data types; the path-traced modes always cast shadows.
+        ambient_light_intensity: Intensity for ``omni:rtx:rt:ambientLight:intensity``. Must be a
+            finite non-negative number. Defaults to ``1.0``.
+        transparent_background: Whether to author ``OmniRtxPostCompositingAPI_1`` over a black
+            background ``(0.0, 0.0, 0.0)`` so background pixels carry ``alpha == 0``. Defaults to
+            ``False``.
 
     Returns:
         The USD snippet for the render scope, without a layer header or metadata.
+
+    Raises:
+        ValueError: If ``ambient_light_intensity`` is invalid, or if ``transparent_background`` is
+            ``True`` while ``spec.cfg.background_color`` specifies a non-black color.
     """
+    if isinstance(ambient_light_intensity, bool) or not isinstance(ambient_light_intensity, int | float):
+        raise ValueError(
+            f"ambient_light_intensity must be a finite non-negative float, got {ambient_light_intensity!r}."
+        )
+    ambient_value = float(ambient_light_intensity)
+    if not math.isfinite(ambient_value) or ambient_value < 0.0:
+        raise ValueError(
+            f"ambient_light_intensity must be a finite non-negative float, got {ambient_light_intensity!r}."
+        )
+    if not isinstance(transparent_background, bool):
+        raise ValueError(f"transparent_background must be a bool, got {transparent_background!r}.")
+
     data_types = list(spec.cfg.data_types or ["rgb"])
     if spec.cfg.isp_cfg is not None and "rgb_hdr" not in data_types:
         data_types.append("rgb_hdr")
@@ -220,14 +243,36 @@ def build_render_scope_usd(
     device_ids_line = "" if device_id is None else f"\n        uint[] deviceIds = [{device_id}]"
 
     background_color = getattr(spec.cfg, "background_color", None)
-    if background_color is None:
-        bg_type_line = 'token omni:rtx:background:source:type = "domeLight"'
-    else:
-        r, g, b = background_color
+    if transparent_background:
+        if background_color is not None:
+            r, g, b = background_color
+            if float(r) != 0.0 or float(g) != 0.0 or float(b) != 0.0:
+                raise ValueError(
+                    "OVRTX transparent_background=True requires black background_color (0.0, 0.0, 0.0) or None "
+                    f"to avoid soft-edge background color contamination, got {background_color!r}."
+                )
+        api_schemas = '["OmniRtxSettingsCommonAdvancedAPI_1", "OmniRtxPostCompositingAPI_1"]'
         bg_type_line = (
-            f'token omni:rtx:background:source:type = "color"\n'
-            f"        color3f omni:rtx:background:source:color = ({r}, {g}, {b})"
+            'token omni:rtx:background:source:type = "color"\n'
+            "        color3f omni:rtx:background:source:color = (0.0, 0.0, 0.0)"
         )
+        compositing_block = (
+            "\n        bool omni:rtx:post:compositing:enabled = true"
+            "\n        bool omni:rtx:post:compositing:doComposite = false"
+            "\n        bool omni:rtx:post:compositing:outputAlpha = true"
+            "\n        bool omni:rtx:post:compositing:premultiply = false"
+        )
+    else:
+        api_schemas = '["OmniRtxSettingsCommonAdvancedAPI_1"]'
+        compositing_block = ""
+        if background_color is None:
+            bg_type_line = 'token omni:rtx:background:source:type = "domeLight"'
+        else:
+            r, g, b = background_color
+            bg_type_line = (
+                f'token omni:rtx:background:source:type = "color"\n'
+                f"        color3f omni:rtx:background:source:color = ({r}, {g}, {b})"
+            )
 
     # Minimal is the only OVRTX render mode with a shadow switch, so ``enable_shadows`` is authored
     # only there. The path-traced modes always trace shadows: ``omni:rtx:shadows:enabled`` exists as
@@ -258,11 +303,11 @@ def build_render_scope_usd(
 def Scope "{render_data.render_scope_name}"
 {{
     def RenderProduct "{render_data.render_product_name}" (
-        prepend apiSchemas = ["OmniRtxSettingsCommonAdvancedAPI_1"]
+        prepend apiSchemas = {api_schemas}
     ) {{
         rel camera = [<{camera_path}>]{device_ids_line}
-        {bg_type_line}
-        float omni:rtx:rt:ambientLight:intensity = 1.0
+        {bg_type_line}{compositing_block}
+        float omni:rtx:rt:ambientLight:intensity = {ambient_value}
         {render_mode_block}
         token[] omni:rtx:waitForEvents = ["AllLoadingFinished", "OnlyOnFirstRequest"]
         rel orderedVars = [{ordered_vars}]
@@ -290,6 +335,8 @@ def build_render_product_as_string(
     *,
     device_id: int | None = None,
     enable_shadows: bool = False,
+    ambient_light_intensity: float = 1.0,
+    transparent_background: bool = False,
 ) -> str:
     """Build a complete render product USD layer as a string.
 
@@ -307,11 +354,22 @@ def build_render_product_as_string(
             assigns the device automatically.
         enable_shadows: Whether lights cast shadows. Defaults to False. Only honored for the
             ``simple_shading_*`` data types, which are the ones that select RTX Minimal mode.
+        ambient_light_intensity: Intensity for ``omni:rtx:rt:ambientLight:intensity``. Defaults
+            to ``1.0``.
+        transparent_background: Whether to enable transparent background alpha output via
+            ``OmniRtxPostCompositingAPI_1`` over a black background. Defaults to ``False``.
 
     Returns:
         Render product USD layer, including the USDA header and default prim metadata.
     """
-    camera_content = build_render_scope_usd(spec, render_data, device_id=device_id, enable_shadows=enable_shadows)
+    camera_content = build_render_scope_usd(
+        spec,
+        render_data,
+        device_id=device_id,
+        enable_shadows=enable_shadows,
+        ambient_light_intensity=ambient_light_intensity,
+        transparent_background=transparent_background,
+    )
     return f'#usda 1.0\n(defaultPrim = "{render_data.render_scope_name}")\n' + camera_content
 
 
@@ -319,10 +377,11 @@ def create_scene_partition_attributes(
     stage,
     num_envs: int = 1,
 ) -> None:
-    """Create scene partition attributes for env roots and cameras.
+    """Create scene partition attributes for env roots, cameras, and env-local lights.
 
-    Camera prims are discovered by USD type (``UsdGeom.Camera``) rather than by name, so this works regardless of
-    where the camera is placed in the hierarchy.
+    Camera prims (``UsdGeom.Camera``) and light prims (``UsdLux.LightAPI``) are discovered by USD
+    type/API under each ``/World/envs/env_{i}`` subtree, leaving stage-level shared lights such as
+    ``/World/background`` untouched. Attribute authoring is idempotent.
 
     Args:
         stage: USD stage to modify.
@@ -340,9 +399,11 @@ def create_scene_partition_attributes(
         scene_partition = f"env_{env_idx}"
 
         for prim in Usd.PrimRange(env_prim):
+            if prim.IsInstanceProxy():
+                continue
             if prim.GetPath() == env_prim.GetPath():
                 attr_path = prim.GetPath().AppendProperty("primvars:omni:scenePartition")
-            elif prim.IsA(UsdGeom.Camera):
+            elif prim.IsA(UsdGeom.Camera) or prim.HasAPI(UsdLux.LightAPI):
                 attr_path = prim.GetPath().AppendProperty("omni:scenePartition")
             else:
                 continue
@@ -353,11 +414,14 @@ def create_scene_partition_attributes(
     variability = Sdf.VariabilityUniform
     is_custom = True
 
-    # Create the attributes and set the default values.
+    # Create the attributes idempotently and set their default values.
     with Sdf.ChangeBlock():
         for attr_path, scene_partition in attr_updates:
-            Sdf.JustCreatePrimAttributeInLayer(root_layer, attr_path, type_name, variability, is_custom)
-            root_layer.GetAttributeAtPath(attr_path).default = scene_partition
+            attr_spec = root_layer.GetAttributeAtPath(attr_path)
+            if attr_spec is None:
+                Sdf.JustCreatePrimAttributeInLayer(root_layer, attr_path, type_name, variability, is_custom)
+                attr_spec = root_layer.GetAttributeAtPath(attr_path)
+            attr_spec.default = scene_partition
             logger.debug("Set scene partition '%s' on '%s'", scene_partition, attr_path.GetPrimPath())
 
 

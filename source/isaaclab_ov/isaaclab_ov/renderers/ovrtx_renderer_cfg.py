@@ -95,6 +95,24 @@ class OVRTXRendererCfg(RendererCfg):
     does not change ``rgb`` and the other AOV outputs.
     """
 
+    ambient_light_intensity: float = 1.0
+    """Intensity of OVRTX's built-in RTPT ambient light (``omni:rtx:rt:ambientLight:intensity``).
+
+    Defaults to ``1.0`` to preserve upstream behavior. Lowering this value (e.g., to ``0.0`` or
+    matching Kit's ``/rtx/sceneDb/ambientLightIntensity``) avoids ambient wash-out when driving
+    per-environment analytical lights.
+    """
+
+    transparent_background: bool = False
+    """Whether to output transparent background alpha via ``OmniRtxPostCompositingAPI_1``.
+
+    Defaults to ``False``. When ``True``, each render product applies ``OmniRtxPostCompositingAPI_1``
+    with ``enabled=true``, ``doComposite=false``, ``outputAlpha=true``, and ``premultiply=false`` over
+    a black background ``(0.0, 0.0, 0.0)`` (matching Kit's ``premultiplyColorByAlpha=false``) so
+    background pixels carry ``alpha == 0`` without double-premultiplying anti-aliased edges for
+    downstream linear-sRGB GPU compositing.
+    """
+
     colorize_semantic_segmentation: bool = True
     """Whether to colorize semantic segmentation output. Defaults to True.
 

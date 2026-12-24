@@ -19,7 +19,7 @@ import numpy as np
 import warp as wp
 from packaging import version
 
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdRender
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdRender
 
 from isaaclab.app.settings_manager import get_settings_manager
 from isaaclab.renderers import BaseRenderer, RenderBufferKind, RenderBufferSpec
@@ -292,7 +292,8 @@ class IsaacRtxRenderer(BaseRenderer):
 
         When enabled, for each ``/World/envs/env_{i}`` root, writes the inheriting primvar
         ``primvars:omni:scenePartition`` (token ``env_{i}``) on the root and the matching
-        non-primvar ``omni:scenePartition`` token on every :class:`UsdGeom.Camera` descendant.
+        non-primvar ``omni:scenePartition`` token on every :class:`UsdGeom.Camera` descendant
+        and every non-:class:`UsdLux.DomeLight` :class:`UsdLux.LightAPI` descendant.
         RTX honors primvar inheritance, so the env-root primvar propagates to all descendant
         geometry and isolates each env's render tile.
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.prepare_stage`."""
@@ -314,9 +315,13 @@ class IsaacRtxRenderer(BaseRenderer):
                     continue
                 token = f"env_{env_idx}"
                 for prim in Usd.PrimRange(env_prim):
+                    if prim.IsInstanceProxy():
+                        continue
                     if prim == env_prim:
                         attr_path = prim.GetPath().AppendProperty("primvars:omni:scenePartition")
-                    elif prim.IsA(UsdGeom.Camera):
+                    elif prim.IsA(UsdGeom.Camera) or (
+                        prim.HasAPI(UsdLux.LightAPI) and not prim.IsA(UsdLux.DomeLight)
+                    ):
                         attr_path = prim.GetPath().AppendProperty("omni:scenePartition")
                     else:
                         continue
